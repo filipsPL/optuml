@@ -3,10 +3,12 @@ OptuML: Optuna-based Machine Learning Model Optimizer
 A scikit-learn compatible optimizer for automatic hyperparameter tuning
 """
 
+import inspect
 import optuna
 import numpy as np
 import time
 import warnings
+from collections import Counter
 from typing import Optional, Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
@@ -81,9 +83,11 @@ def _make_logistic_regression(**kwargs):
     ``l1_ratio`` + ``C``. Older sklearn only honours ``l1_ratio`` when
     ``penalty="elasticnet"``; passing ``l1_ratio`` alone is accepted but silently
     ignored (penalty stays "l2"), so the API generation is detected from the
-    default value of ``penalty`` rather than by catching a TypeError.
+    constructor signature rather than by catching a TypeError. The signature also
+    covers releases where ``penalty`` is removed altogether (announced for 1.10).
     """
-    if LogisticRegression().penalty == "deprecated":
+    penalty = inspect.signature(LogisticRegression).parameters.get("penalty")
+    if penalty is None or penalty.default == "deprecated":
         # sklearn >= 1.8: l1_ratio is used directly, no penalty param
         return LogisticRegression(**kwargs)
     # sklearn < 1.8: translate l1_ratio back to penalty
@@ -120,11 +124,14 @@ def _facade_has(method):
     return check
 
 
-class _LabelEncodingClassifier(BaseEstimator, ClassifierMixin):
+class _LabelEncodingClassifier(ClassifierMixin, BaseEstimator):
     """Wrap a classifier so it accepts arbitrary class labels.
 
     XGBoost's sklearn classifier requires targets encoded as ``0..n_classes-1`` and
-    raises on string or non-contiguous integer labels. This wrapper label-encodes
+    raises on string or non-contiguous integer labels; sklearn's ``MLPClassifier``
+    fails on string labels when ``early_stopping=True``. ``ClassifierMixin`` must come
+    first in the bases: otherwise sklearn >= 1.6 tags do not mark this as a classifier
+    and probability-based scorers (roc_auc, ...) raise. This wrapper label-encodes
     ``y`` on ``fit`` and inverse-transforms predictions, so ``XGBClassifier`` behaves
     like every other classifier (which accept arbitrary labels). It is a plain
     ``BaseEstimator`` (single ``estimator`` param), so ``sklearn.clone`` works and it
@@ -171,6 +178,25 @@ def _frlearn_owa_weights(name):
             "reciprocally_linear": ReciprocallyLinearWeights}[name]()
 
 
+class _AtMost:
+    """Picklable frlearn ``k``: ``min(k, n)``, resolved per class by frlearn.
+
+    frlearn raises when a plain integer ``k`` exceeds the number of available
+    records, but rounds a callable's result into the valid range.
+    """
+
+    def __init__(self, k):
+        self.k = k
+
+    def __call__(self, n):
+        return min(self.k, n)
+
+
+def _frlearn_k(k):
+    """Clip a positive number of neighbours to the data size; pass None/0/callables through."""
+    return k if k is None or callable(k) or k < 1 else _AtMost(k)
+
+
 def _dense(X, name):
     from scipy.sparse import issparse
     if issparse(X):
@@ -211,8 +237,8 @@ class _FRClassifierBase(ClassifierMixin, BaseEstimator):
 class FRNNClassifier(_FRClassifierBase):
     """Fuzzy Rough Nearest Neighbour classifier (frlearn ``FRNN``), sklearn API.
 
-    Defaults mirror frlearn: ``upper_k = lower_k = 20`` (frlearn clips k to the
-    class size), linear OWA weights, Boscovich (Manhattan) dissimilarity.
+    Defaults mirror frlearn: ``upper_k = lower_k = 20`` (clipped to the class /
+    complement size), linear OWA weights, Boscovich (Manhattan) dissimilarity.
     """
 
     def __init__(self, upper_k=20, lower_k=20, weights="linear", dissimilarity="boscovich"):
@@ -224,8 +250,8 @@ class FRNNClassifier(_FRClassifierBase):
     def _build(self):
         from frlearn.classifiers import FRNN
         w = _frlearn_owa_weights(self.weights)
-        return FRNN(upper_weights=w, upper_k=self.upper_k, lower_weights=_frlearn_owa_weights(self.weights),
-                    lower_k=self.lower_k, dissimilarity=self.dissimilarity)
+        return FRNN(upper_weights=w, upper_k=_frlearn_k(self.upper_k), lower_weights=_frlearn_owa_weights(self.weights),
+                    lower_k=_frlearn_k(self.lower_k), dissimilarity=self.dissimilarity)
 
 
 class FROVOCOClassifier(_FRClassifierBase):
@@ -243,7 +269,7 @@ class FROVOCOClassifier(_FRClassifierBase):
 
     def _build(self):
         from frlearn.classifiers import FROVOCO
-        return FROVOCO(balanced_k=self.balanced_k, ir_threshold=self.ir_threshold,
+        return FROVOCO(balanced_k=_frlearn_k(self.balanced_k), ir_threshold=self.ir_threshold,
                        dissimilarity=self.dissimilarity)
 
 
@@ -262,7 +288,7 @@ class FRNNRegressor(RegressorMixin, BaseEstimator):
         from frlearn.regressors import FRNN
         X = _dense(X, type(self).__name__)
         self.n_features_in_ = X.shape[1]
-        self.model_ = FRNN(k=self.k, dissimilarity=self.dissimilarity)(X, np.asarray(y, dtype=float))
+        self.model_ = FRNN(k=_frlearn_k(self.k), dissimilarity=self.dissimilarity)(X, np.asarray(y, dtype=float))
         return self
 
     def predict(self, X):
@@ -596,6 +622,19 @@ _NAN_TOLERANT_ALGORITHMS = frozenset({
 _TARGET_SCALE_ALGORITHMS = frozenset({"SVR", "MLPRegressor", "SGDRegressor", "LinearSVR"})
 
 
+def _materialize_splits(cv):
+    """Return an iterable of (train, test) splits as a list; None for ints and splitters."""
+    if isinstance(cv, int) or hasattr(cv, "split") or not hasattr(cv, "__iter__"):
+        return None
+    splits = list(cv)
+    if not splits:
+        raise ValueError(
+            "cv yielded no splits. A generator can only be used for one fit(); "
+            "pass a list of splits or a splitter object to fit repeatedly."
+        )
+    return splits
+
+
 def _nested_cv_score(estimator, X, y, scoring, outer_cv, random_state, stratify):
     """Unbiased generalization estimate via nested cross-validation.
 
@@ -729,7 +768,8 @@ class OptimizerBase(BaseEstimator):
         ``cv`` is returned unchanged.
         """
         if not isinstance(self.cv, int):
-            return self.cv
+            splits = getattr(self, "_cv_splits_", None)
+            return self.cv if splits is None else splits
         from sklearn.model_selection import StratifiedKFold, KFold
         # With random_state=None the seed is drawn once per fit() (see _init_cv_seed),
         # so every trial is scored on the same folds and trials stay comparable.
@@ -739,7 +779,12 @@ class OptimizerBase(BaseEstimator):
         return KFold(n_splits=self.cv, shuffle=True, random_state=seed)
 
     def _init_cv_seed(self):
-        """Fix the CV shuffling seed for this fit (random if random_state is None)."""
+        """Fix the CV folds for this fit.
+
+        Draws the shuffling seed (random if random_state is None) and materializes an
+        iterable of splits, since a generator would be exhausted by the first trial.
+        """
+        self._cv_splits_ = _materialize_splits(self.cv)
         if self.random_state is None:
             self._cv_seed_ = int(np.random.randint(0, 2**31 - 1))
         else:
@@ -749,8 +794,45 @@ class OptimizerBase(BaseEstimator):
         """Value for sklearn's finite-check kwarg: allow NaN for NaN-native models."""
         return "allow-nan" if self.algorithm in _NAN_TOLERANT_ALGORITHMS else True
 
+    @staticmethod
+    def _string_columns(X):
+        """Column names of a DataFrame if they are all strings, else None (sklearn's rule)."""
+        columns = getattr(X, "columns", None)
+        if columns is None or not all(isinstance(c, str) for c in columns):
+            return None
+        return list(columns)
+
+    def _store_feature_names(self, X):
+        """Record DataFrame column names, dropping names left over from a previous fit."""
+        if hasattr(X, "columns"):
+            self.feature_names_in_ = np.array(X.columns)
+        elif hasattr(self, "feature_names_in_"):
+            del self.feature_names_in_
+
+    def _check_feature_names(self, X):
+        """Reject a DataFrame whose columns differ from, or are ordered unlike, those in fit().
+
+        Input is converted to a plain array before prediction, so a mismatch would
+        otherwise silently feed the wrong features to the model.
+        """
+        fitted = getattr(self, "feature_names_in_", None)
+        given = self._string_columns(X)
+        if fitted is None or given is None or not all(isinstance(c, str) for c in fitted):
+            return
+        fitted = list(fitted)
+        if given == fitted:
+            return
+        if sorted(given) == sorted(fitted):
+            detail = "Feature names must be in the same order as they were in fit."
+        else:
+            missing = [c for c in fitted if c not in given]
+            unseen = [c for c in given if c not in fitted]
+            detail = f"Missing: {missing[:5]}; not seen at fit time: {unseen[:5]}."
+        raise ValueError(f"The feature names should match those that were passed during fit. {detail}")
+
     def _check_X(self, X):
         """check_array with NaN policy and sklearn-version-compatible kwarg name."""
+        self._check_feature_names(X)
         kw = dict(accept_sparse=["csc", "csr"], ensure_2d=True)
         try:
             X = check_array(X, ensure_all_finite=self._finite_arg(), **kw)
@@ -791,6 +873,9 @@ class OptimizerBase(BaseEstimator):
         fold only (no leakage). For sparse input, centering is disabled
         (``with_mean=False``) to preserve sparsity.
         """
+        if self.algorithm == "MLPClassifier" and getattr(self, "_nonnumeric_y_", False):
+            # sklearn's MLP early stopping calls np.isnan on predicted labels.
+            model = _LabelEncodingClassifier(model)
         if not self._should_scale():
             return model
         if (getattr(self, "_estimator_type", None) == "regressor"
@@ -925,6 +1010,34 @@ class OptimizerBase(BaseEstimator):
             raise optuna.TrialPruned(f"CV failed: {type(e).__name__}: {e}")
         finally:
             executor.shutdown(wait=False)
+
+    def _run_trial(self, trial, X, y):
+        """Run the objective, recording why a trial failed in ``user_attrs["failure_reason"]``."""
+        try:
+            return self._objective(trial, X, y)
+        except optuna.TrialPruned as e:
+            trial.set_user_attr("failure_reason", str(e))
+            raise
+        except Exception as e:
+            trial.set_user_attr("failure_reason", f"{type(e).__name__}: {e}")
+            raise
+
+    def _no_trials_message(self):
+        """Error text for a study without completed trials, quoting the commonest failure."""
+        reasons = Counter(
+            t.user_attrs["failure_reason"]
+            for t in self.study_.get_trials(deepcopy=False) if "failure_reason" in t.user_attrs
+        )
+        msg = "Optimization failed: No successful trials completed. "
+        if reasons:
+            reason, count = reasons.most_common(1)[0]
+            if len(reason) > 500:
+                reason = reason[:500] + "..."
+            msg += f"Most common failure ({count} of {sum(reasons.values())} trials): {reason}\n"
+        return msg + (
+            "Every trial's reason is in study_.trials[i].user_attrs['failure_reason'] "
+            "(common causes: wrong scoring for task type, cv_timeout too low, bad data)."
+        )
 
     def _get_early_stopping_callback(self):
         """Create early stopping callback for Optuna"""
@@ -1426,11 +1539,11 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         ``nested_score(X, y)``.
         """
         # Store feature names before check_X_y converts DataFrame to numpy
-        if hasattr(X, "columns"):
-            self.feature_names_in_ = np.array(X.columns)
+        self._store_feature_names(X)
 
         # Validate input (NaN allowed only for NaN-native algorithms)
         X, y = self._check_Xy(X, y)
+        self._nonnumeric_y_ = np.asarray(y).dtype.kind not in "biuf"
 
         # Store feature information
         self.n_features_in_ = X.shape[1]
@@ -1452,7 +1565,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         optuna.logging.set_verbosity(self._get_optuna_verbosity_level())
         try:
             self.study_.optimize(
-                lambda trial: self._objective(trial, X, y),
+                lambda trial: self._run_trial(trial, X, y),
                 n_trials=self.n_trials,
                 timeout=self.timeout,
                 show_progress_bar=self.show_progress_bar,
@@ -1473,11 +1586,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
 
         # Check if any trials succeeded
         if self.n_trials_completed_ == 0:
-            raise RuntimeError(
-                "Optimization failed: No successful trials completed. "
-                "Check pruned trial messages via study_.trials for the root cause "
-                "(common causes: wrong scoring for task type, cv_timeout too low, bad data)."
-            )
+            raise RuntimeError(self._no_trials_message())
 
         # Store best results
         self.best_params_ = self.study_.best_params
@@ -1599,7 +1708,9 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
             with _warnings.catch_warnings():
                 _warnings.filterwarnings("ignore", message=".*feature names.*", category=UserWarning)
                 return self.best_estimator_.predict(X)
-        return self.best_estimator_.predict(X)
+        pred = self.best_estimator_.predict(X)
+        # CatBoost returns (n, 1) for multiclass targets.
+        return pred.ravel() if pred.ndim == 2 and pred.shape[1] == 1 else pred
 
     @available_if(_fitted_estimator_has("predict_proba"))
     def predict_proba(self, X):
@@ -1637,6 +1748,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         ``predict``/``predict_proba`` output.
         """
         check_is_fitted(self, ["best_estimator_", "n_features_in_"])
+        self._check_feature_names(X)
         X, y = self._check_Xy(X, y)
         self._check_n_features(X)
         if LIGHTGBM_AVAILABLE and self.algorithm == "LGBMClassifier":
@@ -2039,8 +2151,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         ``nested_score(X, y)``.
         """
         # Store feature names before check_X_y converts DataFrame to numpy
-        if hasattr(X, "columns"):
-            self.feature_names_in_ = np.array(X.columns)
+        self._store_feature_names(X)
 
         # Validate input (NaN allowed only for NaN-native algorithms)
         X, y = self._check_Xy(X, y, y_numeric=True)
@@ -2068,7 +2179,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         optuna.logging.set_verbosity(self._get_optuna_verbosity_level())
         try:
             self.study_.optimize(
-                lambda trial: self._objective(trial, X, y),
+                lambda trial: self._run_trial(trial, X, y),
                 n_trials=n_trials,
                 timeout=self.timeout,
                 show_progress_bar=self.show_progress_bar,
@@ -2089,11 +2200,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
 
         # Check if any trials succeeded
         if self.n_trials_completed_ == 0:
-            raise RuntimeError(
-                "Optimization failed: No successful trials completed. "
-                "Check pruned trial messages via study_.trials for the root cause "
-                "(common causes: wrong scoring for task type, cv_timeout too low, bad data)."
-            )
+            raise RuntimeError(self._no_trials_message())
 
         # Store best results
         self.best_params_ = self.study_.best_params
@@ -2221,6 +2328,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         ``predict`` output.
         """
         check_is_fitted(self, ["best_estimator_", "n_features_in_"])
+        self._check_feature_names(X)
         X, y = self._check_Xy(X, y, y_numeric=True)
         self._check_n_features(X)
         if LIGHTGBM_AVAILABLE and self.algorithm == "LGBMRegressor":
@@ -2390,7 +2498,13 @@ class Optimizer(BaseEstimator):
 
     def fit(self, X, y):
         """Fit the optimizer"""
-        self._optimizer.fit(X, y)
+        try:
+            self._optimizer.fit(X, y)
+        except Exception:
+            # Keep the failed study reachable for diagnosis.
+            if hasattr(self._optimizer, "study_"):
+                self.study_ = self._optimizer.study_
+            raise
 
         # Mirror all fitted attributes
         self.best_params_ = self._optimizer.best_params_
@@ -2409,6 +2523,8 @@ class Optimizer(BaseEstimator):
 
         if hasattr(self._optimizer, "feature_names_in_"):
             self.feature_names_in_ = self._optimizer.feature_names_in_
+        elif hasattr(self, "feature_names_in_"):
+            del self.feature_names_in_
 
         return self
 
@@ -2672,7 +2788,8 @@ class AlgorithmBenchmark:
         from sklearn.model_selection import StratifiedKFold, KFold
 
         if not isinstance(self.cv, int):
-            return self.cv
+            splits = _materialize_splits(self.cv)
+            return self.cv if splits is None else splits
         seed = self.random_state
         if seed is None:
             seed = int(np.random.randint(0, 2**31 - 1))
@@ -2806,9 +2923,11 @@ class AlgorithmBenchmark:
             for r in self.results_
         ]
 
-        ascending = self.direction == "minimize"
-        rows.sort(key=lambda r: (r["best_score"] != r["best_score"], r["best_score"]),
-                  reverse=not ascending)
+        # Failed runs have a NaN score and always go last, whatever the direction.
+        failed = [r for r in rows if r["best_score"] != r["best_score"]]
+        rows = [r for r in rows if r["best_score"] == r["best_score"]]
+        rows.sort(key=lambda r: r["best_score"], reverse=self.direction != "minimize")
+        rows += failed
 
         try:
             import pandas as pd

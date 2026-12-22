@@ -1290,3 +1290,131 @@ def test_rulefit_classifier_multiclass(classification_data):
     opt = Optimizer(algorithm="RuleFitClassifier", n_trials=1, cv=3, random_state=0).fit(X_train, y_train)
     assert opt.predict_proba(X_test).shape == (len(X_test), 3)
     assert len(opt.best_estimator_.estimators_) == 3
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: labels, scorers, feature names, failure reporting, CV splits
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("scoring", ["roc_auc", "roc_auc_ovr"])
+def test_xgb_probability_scoring(scoring):
+    pytest.importorskip("xgboost")
+    X, y = load_iris(return_X_y=True)
+    if scoring == "roc_auc":
+        X, y = X[y > 0], y[y > 0]
+    opt = Optimizer("XGBClassifier", n_trials=2, cv=3, scoring=scoring, random_state=0).fit(X, y)
+    assert opt.n_trials_completed_ == 2
+    assert opt.best_score_ > 0.8
+
+
+def test_label_encoding_wrapper_is_classifier():
+    from sklearn.base import is_classifier
+    from sklearn.naive_bayes import GaussianNB
+    from optuml.optuml import _LabelEncodingClassifier
+    assert is_classifier(_LabelEncodingClassifier(GaussianNB()))
+
+
+@pytest.mark.parametrize("scale", ["auto", False])
+def test_mlp_string_labels(scale):
+    X, y = load_iris(return_X_y=True)
+    labels = np.array(["a", "b", "c"])[y]
+    opt = Optimizer("MLPClassifier", n_trials=2, cv=3, random_state=0, scale=scale).fit(X, labels)
+    assert opt.n_trials_completed_ == 2
+    assert set(opt.predict(X)) <= {"a", "b", "c"}
+    assert opt.predict_proba(X).shape == (150, 3)
+
+
+def test_catboost_multiclass_predict_is_1d():
+    pytest.importorskip("catboost")
+    X, y = load_iris(return_X_y=True)
+    opt = Optimizer("CatBoostClassifier", n_trials=1, cv=3, random_state=0).fit(X, y)
+    pred = opt.predict(X)
+    assert pred.shape == y.shape
+    assert np.mean(pred == y) == pytest.approx(opt.score(X, y))
+
+
+@pytest.mark.parametrize("algorithm", ["GaussianNB", "Ridge"])
+def test_dataframe_columns_checked_at_predict(algorithm):
+    pytest.importorskip("pandas")
+    X, y = load_iris(return_X_y=True, as_frame=True)
+    opt = Optimizer(algorithm, n_trials=2, cv=3, random_state=0).fit(X, y)
+    np.testing.assert_array_equal(opt.predict(X), opt.predict(X.to_numpy()))
+    reordered = X[X.columns[::-1]]
+    with pytest.raises(ValueError, match="same order"):
+        opt.predict(reordered)
+    with pytest.raises(ValueError, match="same order"):
+        opt.score(reordered, y)
+    with pytest.raises(ValueError, match="Missing"):
+        opt.predict(X.rename(columns={X.columns[0]: "other"}))
+    # Names must not survive a refit on an unnamed array.
+    opt.fit(X.to_numpy()[:, :2], y)
+    assert not hasattr(opt, "feature_names_in_")
+    assert opt.predict(X.iloc[:, [1, 0]]).shape == y.shape
+
+
+@pytest.mark.parametrize("direction, expected", [("maximize", ["hi", "lo"]), ("minimize", ["lo", "hi"])])
+def test_benchmark_summary_puts_failures_last(direction, expected):
+    bench = AlgorithmBenchmark("classification", algorithms=["GaussianNB"], direction=direction)
+    row = dict(n_trials_completed=1, fit_time=0.0, error=None)
+    bench.results_ = [
+        dict(row, algorithm="lo", best_score=0.1),
+        dict(row, algorithm="failed", best_score=float("nan"), error="boom"),
+        dict(row, algorithm="hi", best_score=0.9),
+    ]
+    summary = bench.summary()
+    names = [r["algorithm"] for r in summary] if isinstance(summary, list) else list(summary["algorithm"])
+    assert names == expected + ["failed"]
+
+
+def test_failure_reason_is_reported():
+    X, y = load_iris(return_X_y=True)
+    opt = Optimizer("GaussianNB", n_trials=2, scoring="roc_auc", random_state=0)
+    with pytest.raises(RuntimeError, match="multi_class must be in"):
+        opt.fit(X, y)
+    assert all("ValueError" in t.user_attrs["failure_reason"] for t in opt.study_.trials)
+
+
+def test_frlearn_k_clipped_to_class_size():
+    pytest.importorskip("frlearn")
+    from optuml.optuml import FRNNClassifier, FROVOCOClassifier, FRNNRegressor
+    X, y = load_iris(return_X_y=True)
+    keep = np.r_[0:8, 50:100, 100:150]  # smallest class has 8 samples
+    X, y = X[keep], y[keep]
+    for big, exact in [
+        (FRNNClassifier(upper_k=500, lower_k=5), FRNNClassifier(upper_k=8, lower_k=5)),
+        (FROVOCOClassifier(balanced_k=50), None),
+        (FRNNRegressor(k=500), FRNNRegressor(k=len(y))),
+    ]:
+        big.fit(X, y)
+        assert big.predict(X).shape == y.shape
+        if isinstance(exact, FRNNRegressor):
+            np.testing.assert_allclose(big.predict(X), exact.fit(X, y).predict(X))
+        elif exact is not None:
+            # only the smallest class is clipped, so its memberships match k = class size
+            a, b = big.model_(X), exact.fit(X, y).model_(X)
+            np.testing.assert_allclose(a[:, 0], b[:, 0])
+            assert not np.allclose(a[:, 1], b[:, 1])
+
+
+def test_generator_cv_used_by_every_trial():
+    from sklearn.model_selection import StratifiedKFold
+    X, y = load_iris(return_X_y=True)
+    opt = Optimizer("GaussianNB", n_trials=5, random_state=0, cv=StratifiedKFold(3).split(X, y)).fit(X, y)
+    assert opt.n_trials_completed_ == 5
+    with pytest.raises(ValueError, match="no splits"):
+        opt.fit(X, y)
+    bench = AlgorithmBenchmark("classification", algorithms=["GaussianNB", "QDA"], n_trials=2,
+                               cv=StratifiedKFold(3).split(X, y)).fit(X, y)
+    assert [r["error"] for r in bench.results_] == [None] * 3
+
+
+def test_logistic_regression_without_penalty_param(monkeypatch):
+    """sklearn has announced the removal of ``penalty``; the shim must not touch it."""
+    import optuml.optuml as module
+
+    class NoPenalty:
+        def __init__(self, C=1.0, l1_ratio=0.0):
+            self.C, self.l1_ratio = C, l1_ratio
+
+    monkeypatch.setattr(module, "LogisticRegression", NoPenalty)
+    assert module._make_logistic_regression(C=2.0, l1_ratio=0.5).l1_ratio == 0.5

@@ -474,7 +474,9 @@ All algorithms and the dummy baseline are scored on **the same CV folds**: with 
 > **The ranking is exploratory.** Each algorithm's `best_score` is the best of its trials on the same folds it is reported on, so it is optimistically biased, and not uniformly: algorithms with larger search spaces gain more than parameter-free ones (e.g. `LinearRegression`, 1 trial). To compare finalists without bias, use [`nested_score()`](#unbiased-evaluation-nested-cross-validation):
 >
 > ```python
-> for name in bench.summary()["algorithm"][:3]:          # top-3 finalists
+> ranking = bench.summary()
+> ranking = ranking[~ranking["is_dummy"] & ranking["error"].isna()]   # skip baseline and failures
+> for name in ranking["algorithm"][:3]:                  # top-3 finalists
 >     print(name, bench.optimizers_[name].nested_score(X_train, y_train).mean())
 > ```
 
@@ -623,7 +625,10 @@ Specialized optimizer for regression algorithms with appropriate default scoring
 ## Troubleshooting
 
 ### Issue: "No successful trials completed"
-**Solution**: Increase `cv_timeout` or reduce `cv` folds:
+The error quotes the most common failure; every trial's reason is in
+`optimizer.study_.trials[i].user_attrs["failure_reason"]`.
+
+**Solution**: Fix the reported cause. If it is a timeout, increase `cv_timeout` or reduce `cv` folds:
 ```python
 optimizer = Optimizer(algorithm="SVC", cv_timeout=300, cv=3)
 ```

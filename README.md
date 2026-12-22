@@ -334,7 +334,7 @@ optimizer = Optimizer(
 
 ### Feature Scaling
 
-Many algorithms (SVM, KNN, MLP, and regularized-linear models) perform poorly on unscaled features, while trees are scale-invariant. The `scale` parameter controls standardization so every algorithm competes on equal footing:
+Many algorithms (SVM, KNN, MLP, regularized-linear models, and LDA, QDA and GaussianNB once regularized) perform poorly on unscaled features, while trees are scale-invariant. The `scale` parameter controls standardization so every algorithm competes on equal footing:
 
 ```python
 # scale="auto" (default): standardize only scale-sensitive algorithms
@@ -348,7 +348,18 @@ Optimizer(algorithm="SVC", scale=False)   # never standardize
 
 The scaler is fit **inside each cross-validation fold** (and on the final training data), so no information leaks from validation folds. When scaling applies, `best_estimator_` is a `Pipeline([("scaler", StandardScaler()), ("model", ...)])`. Sparse input keeps its sparsity (`with_mean=False`).
 
-For `SVR`, `LinearSVR`, `MLPRegressor` and `SGDRegressor` the target is standardized as well (the model is wrapped in a `TransformedTargetRegressor`, so `best_estimator_.named_steps["model"]` is that wrapper and predictions are returned on the original scale). Their `epsilon`/`C`/learning-rate ranges assume a unit-scale target.
+The target is standardized as well for regressors whose hyperparameters are in target units (`epsilon`, `C`, L1 penalties, minimum split gains, ...) or that have no intercept: `SVR`, `LinearSVR`, `MLPRegressor`, `SGDRegressor`, `Lasso`, `ElasticNet`, `KernelRidge`, `GaussianProcessRegressor`, `XGBRegressor`, `LGBMRegressor` and `FIGSRegressor`. Results therefore do not depend on the units of `y`. Predictions are returned on the original scale, and `scale=False` turns this off.
+
+These models are wrapped in a `TransformedTargetRegressor`, and `best_params_` refer to the standardized target. To reach the underlying model:
+
+```python
+opt.best_estimator_.regressor_                        # XGBRegressor, LGBMRegressor, FIGSRegressor
+opt.best_estimator_.named_steps["model"].regressor_   # the others (features are scaled too)
+```
+
+### Defaults Are Always Tried
+
+Trial 0 evaluates the library-default hyperparameters (with OptuML's scaling), so `best_score_` is never below the default's CV score on the same folds, provided that trial completes. This is a statement about the CV score only: on unseen data tuned parameters can still do worse. With `n_trials=1` you get the default model. Two approximations: CatBoost's data-dependent default learning rate is represented by 0.03, and zero L1/L2 penalties in XGBoost/LightGBM by 1e-8.
 
 Missing values: `HistGradientBoosting*`, `XGB*`, `LGBM*`, `CatBoost*` and `ExplainableBoosting*` accept `NaN` in `X` (they handle it natively); all other algorithms still reject it.
 
@@ -576,7 +587,7 @@ Specialized optimizer for regression algorithms with appropriate default scoring
 | Parameter                 | Type       | Default    | Description                                |
 | ------------------------- | ---------- | ---------- | ------------------------------------------ |
 | `algorithm`               | str            | required   | ML algorithm to optimize                          |
-| `n_trials`                | int            | 100        | Number of optimization trials                     |
+| `n_trials`                | int            | 100        | Number of optimization trials (trial 0 = library defaults) |
 | `cv`                      | int or splitter| 5          | CV folds (shuffled, seeded) or a splitter object  |
 | `scoring`                 | str/None       | Auto*      | Scoring metric for CV                             |
 | `scale`                   | bool or "auto" | "auto"     | Standardize scale-sensitive algorithms**          |
@@ -590,7 +601,7 @@ Specialized optimizer for regression algorithms with appropriate default scoring
 | `show_progress_bar`       | bool           | False      | Show optimization progress                        |
 
 *Auto defaults: "accuracy" for classifiers, "r2" for regressors
-**`"auto"` scales only scale-sensitive algorithms (SVM, KNN, MLP, regularized-linear); `True`/`False` force/disable. See [Feature Scaling](#feature-scaling).
+**`"auto"` scales only scale-sensitive algorithms (SVM, KNN, MLP, regularized-linear, LDA/QDA, GaussianNB); `True`/`False` force/disable. See [Feature Scaling](#feature-scaling).
 ***All sklearn scoring strings are higher-is-better (including `neg_*`); only use `"minimize"` with a custom lower-is-better objective.
 
 ### Methods

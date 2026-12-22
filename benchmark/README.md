@@ -30,5 +30,6 @@ python benchmark/benchmark-plot.py /tmp/bench/benchmark_results.csv
 - The benchmarked algorithms are taken from `ClassifierOptimizer` / `RegressorOptimizer` `_get_supported_algorithms()`, so optional packages that are installed are included automatically.
 - Datasets: Iris, Wine, Breast Cancer, a synthetic 3-class problem (`make_classification` with label noise; the real ones are near-saturated, which hides tuning gains), Diabetes and Friedman #1.
 - The default-hyperparameter baseline is scaled exactly like OptuML (StandardScaler pipeline for scale-sensitive algorithms, target standardization for some regressors) and uses the same shuffled, seeded CV splitter, so the comparison measures hyperparameter tuning only.
+- OptuML evaluates the defaults as its first trial, so CV gain cannot be negative by construction (unless that trial times out).
 - CV gain is optimistically biased (it is the best of many trials on the same folds); the held-out test gain is the honest number.
-- The results in `benchmark/results/` predate these changes (unscaled baselines, hand-written 16-algorithm list, no trial trajectories) until the benchmark is re-run.
+- The results in `benchmark/results/` predate these changes (defaults as trial 0, scaling of LDA/QDA/GaussianNB, target standardization for more regressors, searched MLP `early_stopping`) until the benchmark is re-run.

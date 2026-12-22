@@ -1248,7 +1248,9 @@ def test_interpretable_models(algorithm, module, task, classification_data_binar
     data = classification_data_binary if task == "clf" else regression_data
     X_train, X_test, y_train, y_test = data
     X_train, y_train = X_train[:150], y_train[:150]  # keep RuleFit's inner LassoCV fast
-    opt = Optimizer(algorithm=algorithm, n_trials=2, cv=3, random_state=0).fit(X_train, y_train)
+    # FIGS is fast but noisy on 150 samples; trial 0 is the (overfitting) default.
+    n_trials = 5 if algorithm.startswith("FIGS") else 2
+    opt = Optimizer(algorithm=algorithm, n_trials=n_trials, cv=3, random_state=0).fit(X_train, y_train)
     score = opt.score(X_test, y_test)
     assert score > (0.85 if task == "clf" else 0.2)
     est_params = opt.best_estimator_.get_params()
@@ -1418,3 +1420,101 @@ def test_logistic_regression_without_penalty_param(monkeypatch):
 
     monkeypatch.setattr(module, "LogisticRegression", NoPenalty)
     assert module._make_logistic_regression(C=2.0, l1_ratio=0.5).l1_ratio == 0.5
+
+
+# ---------------------------------------------------------------------------
+# Library defaults as trial 0, and independence from feature / target units
+# ---------------------------------------------------------------------------
+
+def _all_algorithms():
+    return Optimizer._get_supported_algorithms()
+
+
+# Settings OptuML fixes on purpose, so they may differ from the library defaults.
+_FIXED_SETTINGS = {
+    "random_state", "max_iter", "tol", "dual", "probability", "verbose", "verbosity", "eval_metric",
+    "allow_writing_files", "subsample_freq", "interactions", "outer_bags", "n_jobs",
+}
+
+
+@pytest.mark.parametrize("algorithm", _all_algorithms())
+def test_default_params_match_library_defaults(algorithm, monkeypatch):
+    """The enqueued trial 0 is valid in the search space and builds the default model."""
+    import optuna
+    from optuml.optuml import OptimizerBase, _DEFAULT_PARAMS
+
+    captured = []
+    monkeypatch.setattr(OptimizerBase, "_cross_val_with_timeout",
+                        lambda self, model, X, y: captured.append(model) or np.zeros(2))
+    X, y = load_iris(return_X_y=True)
+    inner = Optimizer(algorithm, random_state=0)._optimizer
+    inner.study_ = optuna.create_study(sampler=inner._make_sampler())
+    inner._enqueue_defaults(X, y)
+    trial = inner.study_.ask()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*out of (the )?range.*")
+        inner._objective(trial, X, y)
+    assert trial.params == _DEFAULT_PARAMS[algorithm]
+
+    inner.best_params_ = trial.params
+    inner._create_best_estimator()
+    for model in (captured[0], inner.best_estimator_):
+        model = getattr(model, "estimator", None) or model  # label-encoding / one-vs-rest wrapper
+        library = type(model)().get_params()
+        for name, value in model.get_params().items():
+            default = library.get(name)
+            if name in _FIXED_SETTINGS or name not in library:
+                continue
+            if type(model).__name__.startswith("XGB") and default is None:
+                continue  # XGBoost reports unset defaults as None
+            if name == "max_features" and {value, default} == {None, 1.0}:
+                continue  # both mean "all features"
+            if isinstance(default, float) and isinstance(value, (int, float)):
+                assert value == pytest.approx(default, abs=1e-8, nan_ok=True), name
+            else:
+                assert value == default, name
+
+
+def test_defaults_are_first_trial_and_a_lower_bound():
+    from sklearn.model_selection import cross_val_score
+    from sklearn.tree import DecisionTreeClassifier
+    X, y = load_iris(return_X_y=True)
+    for seed in range(3):
+        opt = Optimizer("DecisionTreeClassifier", n_trials=5, random_state=seed).fit(X, y)
+        default = cross_val_score(DecisionTreeClassifier(random_state=seed), X, y,
+                                  cv=opt._optimizer._make_cv()).mean()
+        assert opt.study_.trials[0].value == pytest.approx(default)
+        assert opt.best_score_ >= default
+
+
+def test_defaults_clipped_on_tiny_data():
+    rng = np.random.RandomState(0)
+    X, y = rng.rand(8, 1), rng.rand(8)
+    for algorithm, name, expected in [("KNeighborsRegressor", "n_neighbors", 4), ("PLSRegression", "n_components", 1)]:
+        opt = Optimizer(algorithm, n_trials=1, cv=2, random_state=0).fit(X, y)
+        assert opt.best_params_[name] == expected
+
+
+@pytest.mark.parametrize("algorithm", [
+    "Lasso", "ElasticNet", "KernelRidge", "GaussianProcessRegressor", "XGBRegressor", "LGBMRegressor", "FIGSRegressor",
+])
+def test_regression_independent_of_target_units(algorithm):
+    if algorithm not in _all_algorithms():
+        pytest.skip("optional dependency missing")
+    from sklearn.datasets import make_friedman1
+    X, y = make_friedman1(120, 5, noise=1.0, random_state=0)
+    # FIGS breaks split ties by floating-point noise, hence the loose tolerance.
+    tol = 0.05 if algorithm == "FIGSRegressor" else 0.01
+    fits = [Optimizer(algorithm, n_trials=5, cv=3, random_state=0).fit(X, y * a + b)
+            for a, b in ((1, 0), (1e-4, 0), (1e4, 0), (1, 1000))]
+    assert [o.best_score_ for o in fits] == pytest.approx([fits[0].best_score_] * 4, abs=tol)
+    assert fits[0].best_score_ > 0.3
+    assert fits[3].predict(X).mean() == pytest.approx(1000 + y.mean(), abs=2)
+
+
+@pytest.mark.parametrize("algorithm", ["LDA", "QDA", "GaussianNB"])
+def test_generative_classifiers_independent_of_feature_units(algorithm):
+    X, y = load_iris(return_X_y=True)
+    a, b = (Optimizer(algorithm, n_trials=10, cv=3, random_state=0).fit(X * s, y)
+            for s in (1.0, np.array([1e4, 1.0, 1e-3, 1.0])))
+    assert [t.value for t in a.study_.trials] == pytest.approx([t.value for t in b.study_.trials])

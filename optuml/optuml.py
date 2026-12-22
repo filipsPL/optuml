@@ -567,14 +567,17 @@ def _figs_params(params):
     return params
 
 
-# Algorithms whose performance depends materially on feature scaling (distance-based,
-# gradient-based, or regularized-linear models). Tree ensembles, naive Bayes, QDA and
-# plain OLS are scale-invariant for prediction and are intentionally excluded, so
-# scale="auto" leaves them untouched.
+# Algorithms whose performance depends materially on feature scaling: distance-based,
+# gradient-based and regularized-linear models, plus the generative classifiers whose
+# regularizers live in feature units (LDA shrinkage and QDA reg_param pull covariances
+# towards the identity, GaussianNB var_smoothing adds a fraction of the largest feature
+# variance). Tree ensembles and plain OLS are scale-invariant for prediction, so
+# scale="auto" leaves their features untouched.
 _SCALE_SENSITIVE_ALGORITHMS = frozenset({
     # classifiers
     "SVC", "KNeighborsClassifier", "MLPClassifier", "LogisticRegression",
     "RidgeClassifier", "SGDClassifier", "GaussianProcessClassifier", "LinearSVC",
+    "LDA", "QDA", "GaussianNB",
     # regressors
     "SVR", "KNeighborsRegressor", "MLPRegressor", "Ridge", "Lasso", "ElasticNet",
     "SGDRegressor", "GaussianProcessRegressor", "KernelRidge", "BayesianRidge",
@@ -587,7 +590,10 @@ def _make_gp_kernel(kind, nu=None):
 
     The kernel hyperparameters (amplitude, length scale, ...) are fit internally by
     marginal-likelihood maximisation, so only the kernel *family* is searched.
+    ``"default"`` is sklearn's ``kernel=None``: an RBF with fixed unit hyperparameters.
     """
+    if kind == "default":
+        return None
     if kind == "rbf":
         return ConstantKernel(1.0) * RBF(1.0)
     if kind == "matern":
@@ -617,9 +623,92 @@ _NAN_TOLERANT_ALGORITHMS = frozenset({
     "CatBoostClassifier", "CatBoostRegressor",
 })
 
-# Regressors whose hyperparameter ranges (epsilon, C, learning rates) assume a
-# unit-scale target; with scale on, y is standardized via TransformedTargetRegressor.
-_TARGET_SCALE_ALGORITHMS = frozenset({"SVR", "MLPRegressor", "SGDRegressor", "LinearSVR"})
+# Regressors whose hyperparameters are expressed in target units (epsilon, C, learning
+# rates, L1 penalties, minimum split gains) or that have no intercept (KernelRidge).
+# Unless scale=False, y is standardized via TransformedTargetRegressor, so results do
+# not depend on the units of y. This is independent of feature scaling.
+_TARGET_SCALE_ALGORITHMS = frozenset({
+    "SVR", "MLPRegressor", "SGDRegressor", "LinearSVR", "Lasso", "ElasticNet",
+    "KernelRidge", "GaussianProcessRegressor", "XGBRegressor", "LGBMRegressor",
+    "FIGSRegressor",
+})
+
+_FOREST_DEFAULTS = dict(n_estimators=100, max_depth_none=True, min_samples_split=2, min_samples_leaf=1)
+_GB_DEFAULTS = dict(n_estimators=100, max_depth=3, learning_rate=0.1, subsample=1.0,
+                    min_samples_leaf=1, max_features=None)
+_HGB_DEFAULTS = dict(max_iter=100, max_depth_none=True, learning_rate=0.1, min_samples_leaf=20, l2_zero=True)
+_MLP_DEFAULTS = dict(hidden_layer_sizes="100", activation="relu", solver="adam", alpha=1e-4, early_stopping=False)
+_TREE_DEFAULTS = dict(max_depth_none=True, min_samples_split=2, min_samples_leaf=1, max_features=None)
+# L1/L2 terms that default to 0 use the lower bound of their log range (1e-8).
+_LGBM_DEFAULTS = dict(n_estimators=100, max_depth_none=True, learning_rate=0.1, num_leaves=31,
+                      min_child_samples=20, subsample=1.0, colsample_bytree=1.0,
+                      reg_alpha=1e-8, reg_lambda=1e-8)
+_XGB_DEFAULTS = dict(n_estimators=100, max_depth=6, min_child_weight=1.0, learning_rate=0.3,
+                     subsample=1.0, colsample_bytree=1.0, gamma=0.0, reg_alpha=1e-8, reg_lambda=1.0)
+# CatBoost derives its default learning rate from the data; 0.03 is its nominal default.
+_CATBOOST_DEFAULTS = dict(depth=6, learning_rate=0.03, l2_leaf_reg=3.0, iterations=1000, border_count=254)
+_EBM_DEFAULTS = dict(max_bins=1024, max_leaves=2, min_samples_leaf=4)
+_RULEFIT_DEFAULTS = dict(n_estimators=100, tree_size=4, max_rules=30, include_linear=True)
+_FIGS_DEFAULTS = dict(max_rules=12, min_impurity_decrease=0.0, max_trees_none=True, max_depth_none=True)
+
+# Library-default hyperparameters in search-space encoding (sentinels included). They are
+# evaluated as trial 0, so the search result cannot score below them on the same folds.
+_DEFAULT_PARAMS = {
+    "SVC": dict(C=1.0, kernel="rbf", gamma="scale"),
+    "KNeighborsClassifier": dict(n_neighbors=5, weights="uniform", p=2),
+    "RandomForestClassifier": dict(_FOREST_DEFAULTS, max_features="sqrt"),
+    "ExtraTreesClassifier": dict(_FOREST_DEFAULTS, max_features="sqrt"),
+    "AdaBoostClassifier": dict(n_estimators=50, learning_rate=1.0),
+    "GradientBoostingClassifier": _GB_DEFAULTS,
+    "HistGradientBoostingClassifier": _HGB_DEFAULTS,
+    "MLPClassifier": _MLP_DEFAULTS,
+    "GaussianNB": dict(var_smoothing=1e-9),
+    "QDA": dict(reg_param=0.0),
+    "LDA": dict(solver="svd"),
+    "GaussianProcessClassifier": dict(kernel="default", n_restarts_optimizer=0),
+    "LinearSVC": dict(C=1.0, loss="squared_hinge", penalty="l2"),
+    "LogisticRegression": dict(C=1.0, solver="lbfgs"),
+    "RidgeClassifier": dict(alpha=1.0),
+    "DecisionTreeClassifier": dict(_TREE_DEFAULTS, criterion="gini"),
+    "SGDClassifier": dict(loss="hinge", penalty="l2", alpha=1e-4, learning_rate="optimal"),
+    "RoughSetClassifier": dict(n_bins=5, strategy="quantile", reduct_epsilon=0.0, min_support=1,
+                               use_possible_rules=True),
+    "CatBoostClassifier": _CATBOOST_DEFAULTS,
+    "XGBClassifier": _XGB_DEFAULTS,
+    "LGBMClassifier": _LGBM_DEFAULTS,
+    "FRNNClassifier": dict(upper_k=20, lower_k=20, weights="linear", dissimilarity="boscovich"),
+    "FROVOCOClassifier": dict(balanced_k=16, ir_threshold=9.0, dissimilarity="boscovich"),
+    "ExplainableBoostingClassifier": dict(_EBM_DEFAULTS, learning_rate=0.015),
+    "RuleFitClassifier": _RULEFIT_DEFAULTS,
+    "FIGSClassifier": _FIGS_DEFAULTS,
+    "SVR": dict(C=1.0, epsilon=0.1, kernel="rbf", gamma="scale"),
+    "KNeighborsRegressor": dict(n_neighbors=5, weights="uniform", p=2),
+    "RandomForestRegressor": dict(_FOREST_DEFAULTS, max_features=None),
+    "ExtraTreesRegressor": dict(_FOREST_DEFAULTS, max_features=None),
+    "AdaBoostRegressor": dict(n_estimators=50, learning_rate=1.0, loss="linear"),
+    "GradientBoostingRegressor": _GB_DEFAULTS,
+    "HistGradientBoostingRegressor": _HGB_DEFAULTS,
+    "MLPRegressor": _MLP_DEFAULTS,
+    "LinearRegression": {},
+    "Ridge": dict(alpha=1.0),
+    "Lasso": dict(alpha=1.0),
+    "ElasticNet": dict(alpha=1.0, l1_ratio=0.5),
+    "DecisionTreeRegressor": dict(_TREE_DEFAULTS, criterion="squared_error"),
+    "SGDRegressor": dict(loss="squared_error", penalty="l2", alpha=1e-4, learning_rate="invscaling", eta0=0.01),
+    "GaussianProcessRegressor": dict(kernel="default", alpha=1e-10, normalize_y=False, n_restarts_optimizer=0),
+    "KernelRidge": dict(alpha=1.0, kernel="linear"),
+    "PLSRegression": dict(n_components=2),
+    "BayesianRidge": dict(alpha_1=1e-6, alpha_2=1e-6, lambda_1=1e-6, lambda_2=1e-6),
+    "HuberRegressor": dict(epsilon=1.35, alpha=1e-4),
+    "LinearSVR": dict(C=1.0, loss="epsilon_insensitive", epsilon=0.0),
+    "CatBoostRegressor": _CATBOOST_DEFAULTS,
+    "XGBRegressor": _XGB_DEFAULTS,
+    "LGBMRegressor": _LGBM_DEFAULTS,
+    "FRNNRegressor": dict(k=10, dissimilarity="chebyshev"),
+    "ExplainableBoostingRegressor": dict(_EBM_DEFAULTS, learning_rate=0.04),
+    "RuleFitRegressor": _RULEFIT_DEFAULTS,
+    "FIGSRegressor": _FIGS_DEFAULTS,
+}
 
 
 def _materialize_splits(cv):
@@ -694,7 +783,8 @@ class OptimizerBase(BaseEstimator):
         show_progress_bar : bool, default=False
             Whether to show progress bar during optimization
         n_trials : int, default=100
-            Number of trials for optimization
+            Number of trials for optimization. Trial 0 evaluates the library-default
+            hyperparameters.
         timeout : float or None, default=None
             Maximum time allowed for optimization (seconds)
         cv : int or cross-validation splitter, default=5
@@ -719,9 +809,11 @@ class OptimizerBase(BaseEstimator):
             Number of parallel jobs for cross-validation
         scale : bool or {'auto'}, default='auto'
             Feature scaling policy. ``'auto'`` wraps only scale-sensitive
-            algorithms (SVM, KNN, MLP, regularized-linear models) in a
-            StandardScaler, leaving scale-invariant models (trees, naive Bayes,
-            OLS) untouched. ``True`` always scales, ``False`` never scales. The
+            algorithms (SVM, KNN, MLP, regularized-linear models, LDA/QDA,
+            GaussianNB) in a StandardScaler, leaving the features of
+            scale-invariant models (trees, OLS) untouched. ``True`` always scales,
+            ``False`` never scales. Unless ``False``, the target is standardized too
+            for regressors whose hyperparameters are in target units. The
             scaler is fit inside each CV fold (and on the final training data),
             so no information leaks from validation folds.
         """
@@ -867,7 +959,7 @@ class OptimizerBase(BaseEstimator):
         return self.algorithm in _SCALE_SENSITIVE_ALGORITHMS
 
     def _wrap_model(self, model, X):
-        """Wrap ``model`` in a StandardScaler->model Pipeline when scaling applies.
+        """Add target standardization and a StandardScaler->model Pipeline where they apply.
 
         The scaler is a pipeline step, so cross-validation fits it on the training
         fold only (no leakage). For sparse input, centering is disabled
@@ -876,13 +968,13 @@ class OptimizerBase(BaseEstimator):
         if self.algorithm == "MLPClassifier" and getattr(self, "_nonnumeric_y_", False):
             # sklearn's MLP early stopping calls np.isnan on predicted labels.
             model = _LabelEncodingClassifier(model)
-        if not self._should_scale():
-            return model
-        if (getattr(self, "_estimator_type", None) == "regressor"
+        if (self.scale is not False and getattr(self, "_estimator_type", None) == "regressor"
                 and self.algorithm in _TARGET_SCALE_ALGORITHMS):
             from sklearn.compose import TransformedTargetRegressor
             from sklearn.preprocessing import StandardScaler as _YScaler
             model = TransformedTargetRegressor(regressor=model, transformer=_YScaler())
+        if not self._should_scale():
+            return model
         from sklearn.pipeline import Pipeline
         from sklearn.preprocessing import StandardScaler
         from scipy.sparse import issparse
@@ -1010,6 +1102,17 @@ class OptimizerBase(BaseEstimator):
             raise optuna.TrialPruned(f"CV failed: {type(e).__name__}: {e}")
         finally:
             executor.shutdown(wait=False)
+
+    def _enqueue_defaults(self, X, y):
+        """Queue the library defaults as trial 0, so tuning never scores below them."""
+        params = dict(_DEFAULT_PARAMS[self.algorithm])
+        # Keep data-dependent bounds valid on tiny datasets (mirrors _objective).
+        if "n_neighbors" in params:
+            params["n_neighbors"] = min(params["n_neighbors"], len(y) // 2)
+        if "n_components" in params:
+            params["n_components"] = min(params["n_components"], X.shape[1])
+        if params:
+            self.study_.enqueue_trial(params)
 
     def _run_trial(self, trial, X, y):
         """Run the objective, recording why a trial failed in ``user_attrs["failure_reason"]``."""
@@ -1294,8 +1397,9 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
                 alpha=alpha,
                 random_state=self.random_state,
                 max_iter=1000,
-                early_stopping=True,
             )
+            if solver != "lbfgs":  # ignored by lbfgs
+                mlp_params["early_stopping"] = trial.suggest_categorical("early_stopping", [False, True])
             if solver == "sgd":
                 mlp_params["learning_rate"] = trial.suggest_categorical("learning_rate", ["constant", "adaptive"])
             model = MLPClassifier(**mlp_params)
@@ -1320,7 +1424,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
             model = LDA(**lda_params)
 
         elif self.algorithm == "GaussianProcessClassifier":
-            kind = trial.suggest_categorical("kernel", ["rbf", "matern", "rational_quadratic"])
+            kind = trial.suggest_categorical("kernel", ["default", "rbf", "matern", "rational_quadratic"])
             nu = trial.suggest_categorical("nu", [0.5, 1.5, 2.5]) if kind == "matern" else None
             n_restarts = trial.suggest_int("n_restarts_optimizer", 0, 3)
             model = GaussianProcessClassifier(
@@ -1553,6 +1657,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         start_time = time.time()
 
         self.study_ = optuna.create_study(direction=self.direction, sampler=self._make_sampler())
+        self._enqueue_defaults(X, y)
 
         # Add callbacks
         callbacks = []
@@ -1639,7 +1744,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
             self.best_estimator_ = HistGradientBoostingClassifier(**params, random_state=self.random_state)
         elif self.algorithm == "MLPClassifier":
             params["hidden_layer_sizes"] = _decode_hidden_layers(params["hidden_layer_sizes"])
-            self.best_estimator_ = MLPClassifier(**params, random_state=self.random_state, max_iter=1000, early_stopping=True)
+            self.best_estimator_ = MLPClassifier(**params, random_state=self.random_state, max_iter=1000)
         elif self.algorithm == "GaussianNB":
             self.best_estimator_ = GaussianNB(**params)
         elif self.algorithm == "QDA":
@@ -1923,8 +2028,9 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
                 alpha=alpha,
                 random_state=self.random_state,
                 max_iter=1000,
-                early_stopping=True,
             )
+            if solver != "lbfgs":  # ignored by lbfgs
+                mlp_params["early_stopping"] = trial.suggest_categorical("early_stopping", [False, True])
             if solver == "sgd":
                 mlp_params["learning_rate"] = trial.suggest_categorical("learning_rate", ["constant", "adaptive"])
             model = MLPRegressor(**mlp_params)
@@ -1964,7 +2070,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
             model = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, max_iter=5000)
 
         elif self.algorithm == "GaussianProcessRegressor":
-            kind = trial.suggest_categorical("kernel", ["rbf", "matern", "rational_quadratic"])
+            kind = trial.suggest_categorical("kernel", ["default", "rbf", "matern", "rational_quadratic"])
             nu = trial.suggest_categorical("nu", [0.5, 1.5, 2.5]) if kind == "matern" else None
             alpha = trial.suggest_float("alpha", 1e-10, 1e0, log=True)
             normalize_y = trial.suggest_categorical("normalize_y", [False, True])
@@ -2164,6 +2270,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         start_time = time.time()
 
         self.study_ = optuna.create_study(direction=self.direction, sampler=self._make_sampler())
+        self._enqueue_defaults(X, y)
 
         # Add callbacks
         callbacks = []
@@ -2251,7 +2358,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
             self.best_estimator_ = HistGradientBoostingRegressor(**params, random_state=self.random_state)
         elif self.algorithm == "MLPRegressor":
             params["hidden_layer_sizes"] = _decode_hidden_layers(params["hidden_layer_sizes"])
-            self.best_estimator_ = MLPRegressor(**params, random_state=self.random_state, max_iter=1000, early_stopping=True)
+            self.best_estimator_ = MLPRegressor(**params, random_state=self.random_state, max_iter=1000)
         elif self.algorithm == "GaussianProcessRegressor":
             kind = params.pop("kernel")
             nu = params.pop("nu", None)

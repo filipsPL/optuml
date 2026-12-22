@@ -1,5 +1,7 @@
 # test_optimizer.py
 
+import inspect
+
 import pytest
 import numpy as np
 from sklearn.datasets import load_iris, load_diabetes, load_breast_cancer
@@ -10,6 +12,19 @@ from optuml import Optimizer, AlgorithmBenchmark
 # Suppress warnings for cleaner test output
 import warnings
 warnings.filterwarnings('ignore')
+
+
+def _skip_unless_supported(*algorithms):
+    """Skip when an algorithm is missing here.
+
+    Not the same as importing the package: imodels <= 3.0.4 cannot be imported at all
+    on scikit-learn >= 1.10, so ``importorskip`` would raise TypeError instead of
+    skipping. OptuML's supported list already accounts for that.
+    """
+    supported = Optimizer._get_supported_algorithms()
+    missing = [a for a in algorithms if a not in supported]
+    if missing:
+        pytest.skip(f"not supported in this environment: {', '.join(missing)}")
 
 
 @pytest.fixture(scope="module")
@@ -1244,7 +1259,7 @@ _TIER2 = [
 
 @pytest.mark.parametrize("algorithm,module,task", _TIER2)
 def test_interpretable_models(algorithm, module, task, classification_data_binary, regression_data):
-    pytest.importorskip(module)
+    _skip_unless_supported(algorithm)
     data = classification_data_binary if task == "clf" else regression_data
     X_train, X_test, y_train, y_test = data
     X_train, y_train = X_train[:150], y_train[:150]  # keep RuleFit's inner LassoCV fast
@@ -1271,7 +1286,7 @@ def test_ebm_accepts_nan(classification_data_binary):
 
 
 def test_figs_sentinels_resolve_to_none():
-    pytest.importorskip("imodels")
+    _skip_unless_supported("FIGSClassifier")
     from optuml.optuml import _figs_params
     p = _figs_params({"max_rules": 5, "max_trees_none": True, "max_depth_none": False, "max_depth": 3,
                       "min_impurity_decrease": 0.0})
@@ -1287,7 +1302,7 @@ def test_import_does_not_load_imodels():
 
 
 def test_rulefit_classifier_multiclass(classification_data):
-    pytest.importorskip("imodels")
+    _skip_unless_supported("RuleFitClassifier")
     X_train, X_test, y_train, y_test = classification_data  # iris: 3 classes
     opt = Optimizer(algorithm="RuleFitClassifier", n_trials=1, cv=3, random_state=0).fit(X_train, y_train)
     assert opt.predict_proba(X_test).shape == (len(X_test), 3)
@@ -1410,19 +1425,76 @@ def test_generator_cv_used_by_every_trial():
     assert [r["error"] for r in bench.results_] == [None] * 3
 
 
-def test_logistic_regression_without_penalty_param(monkeypatch):
-    """sklearn has announced the removal of ``penalty``; the shim must not touch it."""
+def test_logistic_regression_api_generations(monkeypatch):
+    """The shim must build a valid model on all three LogisticRegression APIs.
+
+    < 1.8 takes ``penalty``; 1.8-1.9 deprecates it in favour of ``l1_ratio`` + ``C``;
+    >= 1.10 removes it and deprecates ``C`` in favour of ``alpha = 1 / C``.
+    """
     import optuml.optuml as module
 
-    class NoPenalty:
-        def __init__(self, C=1.0, l1_ratio=0.0):
-            self.C, self.l1_ratio = C, l1_ratio
+    class Old:  # sklearn < 1.8
+        def __init__(self, C=1.0, penalty="l2", l1_ratio=None, solver="lbfgs"):
+            self.C, self.penalty, self.l1_ratio, self.solver = C, penalty, l1_ratio, solver
 
-    monkeypatch.setattr(module, "LogisticRegression", NoPenalty)
-    assert module._make_logistic_regression(C=2.0, l1_ratio=0.5).l1_ratio == 0.5
+    class Middle:  # sklearn 1.8 - 1.9
+        def __init__(self, C=1.0, penalty="deprecated", l1_ratio=0.0, solver="lbfgs"):
+            self.C, self.penalty, self.l1_ratio, self.solver = C, penalty, l1_ratio, solver
+
+    class New:  # sklearn >= 1.10
+        def __init__(self, alpha=1.0, l1_ratio=0.0, solver="auto"):
+            self.alpha, self.l1_ratio, self.solver = alpha, l1_ratio, solver
+
+    def use(cls, has_penalty, has_alpha, penalty_default=None):
+        monkeypatch.setattr(module, "LogisticRegression", cls)
+        monkeypatch.setattr(module, "_LOGREG_HAS_PENALTY", has_penalty)
+        monkeypatch.setattr(module, "_LOGREG_HAS_ALPHA", has_alpha)
+        params = dict(inspect.signature(cls).parameters)
+        monkeypatch.setattr(module, "_LOGREG_PARAMS", params)
+        return module
+
+    # >= 1.10: C becomes alpha = 1 / C, and penalty is never passed.
+    model = use(New, False, True)._make_logistic_regression(C=4.0, l1_ratio=0.5)
+    assert (model.alpha, model.l1_ratio) == (0.25, 0.5)
+
+    # 1.8 - 1.9: C and l1_ratio go straight through; penalty is left at its default.
+    model = use(Middle, True, False)._make_logistic_regression(C=4.0, l1_ratio=0.5)
+    assert (model.C, model.l1_ratio, model.penalty) == (4.0, 0.5, "deprecated")
+
+    # < 1.8: l1_ratio is translated back into penalty.
+    old_api = use(Old, True, False)
+    assert old_api._make_logistic_regression(C=1.0, l1_ratio=0.0).penalty == "l2"
+    assert old_api._make_logistic_regression(C=1.0, l1_ratio=1.0).penalty == "l1"
+    assert old_api._make_logistic_regression(C=1.0, l1_ratio=0.3).penalty == "elasticnet"
 
 
-# ---------------------------------------------------------------------------
+def test_logistic_regression_search_space_uses_library_default_solver():
+    """The sklearn default solver must stay reachable, whatever it is called."""
+    from optuml.optuml import _LOGREG_DEFAULT_SOLVER, _LOGREG_SOLVERS, _DEFAULT_PARAMS
+    from sklearn.linear_model import LogisticRegression
+
+    assert _LOGREG_DEFAULT_SOLVER == inspect.signature(LogisticRegression).parameters["solver"].default
+    assert _LOGREG_DEFAULT_SOLVER in _LOGREG_SOLVERS
+    assert _DEFAULT_PARAMS["LogisticRegression"]["solver"] == _LOGREG_DEFAULT_SOLVER
+
+
+def test_imodels_disabled_when_it_cannot_be_imported():
+    """imodels <= 3.0.4 cannot be imported on sklearn >= 1.10, so it must not be offered."""
+    from optuml.optuml import IMODELS_AVAILABLE, _LOGREG_HAS_PENALTY
+
+    supported = Optimizer._get_supported_algorithms()
+    offered = [a for a in supported if a.startswith(("RuleFit", "FIGS"))]
+    assert bool(offered) == IMODELS_AVAILABLE
+    if not _LOGREG_HAS_PENALTY:
+        import importlib.metadata as md
+        try:
+            broken = tuple(int(p) for p in md.version("imodels").split(".")[:3] if p.isdigit()) <= (3, 0, 4)
+        except md.PackageNotFoundError:
+            broken = False
+        if broken:
+            assert not IMODELS_AVAILABLE and offered == []
+
+
 # Library defaults as trial 0, and independence from feature / target units
 # ---------------------------------------------------------------------------
 
@@ -1518,3 +1590,109 @@ def test_generative_classifiers_independent_of_feature_units(algorithm):
     a, b = (Optimizer(algorithm, n_trials=10, cv=3, random_state=0).fit(X * s, y)
             for s in (1.0, np.array([1e4, 1.0, 1e-3, 1.0])))
     assert [t.value for t in a.study_.trials] == pytest.approx([t.value for t in b.study_.trials])
+
+
+# ---------------------------------------------------------------------------
+# Grouped data
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def grouped_data():
+    """Near-duplicate rows within 40 groups whose labels are pure noise.
+
+    A leaky split scores high by recognising the group; an honest one is at chance.
+    """
+    rng = np.random.RandomState(0)
+    groups = np.repeat(np.arange(40), 5)
+    X = rng.normal(size=(40, 4))[groups] + rng.normal(scale=0.01, size=(200, 4))
+    y = rng.permutation(np.arange(40) % 2)[groups]
+    order = rng.permutation(200)
+    return X[order], y[order], np.array([f"g{g}" for g in groups])[order]
+
+
+def _split_groups(splits, groups):
+    return all(not set(groups[tr]) & set(groups[te]) for tr, te in splits)
+
+
+@pytest.mark.parametrize("algorithm", ["KNeighborsClassifier", "KNeighborsRegressor"])
+def test_groups_prevent_leakage(algorithm, grouped_data):
+    X, y, groups = grouped_data
+    chance = 0.5 if algorithm.endswith("Classifier") else 0.0
+    opt = Optimizer(algorithm, n_trials=5, random_state=0)
+    assert opt.fit(X, y).best_score_ > 0.9  # random folds: leakage
+    opt.fit(X, y, groups=groups)
+    assert opt.best_score_ < chance + 0.25
+    splits = opt._optimizer._make_cv()
+    assert len(splits) == 5 and _split_groups(splits, groups)
+    assert sorted(np.concatenate([te for _, te in splits])) == list(range(200))
+    # a later fit without groups must not reuse the grouped splits
+    assert opt.fit(X, y).best_score_ > 0.9
+
+
+def test_groups_reach_outer_and_inner_folds(grouped_data, monkeypatch):
+    from optuml.optuml import ClassifierOptimizer
+    pd = pytest.importorskip("pandas")
+    X, y, groups = grouped_data
+    seen = []
+    original = ClassifierOptimizer.fit
+
+    def spy(self, X, y, groups=None):
+        original(self, X, y, groups=groups)
+        seen.append((np.asarray(groups), self._make_cv()))
+        return self
+
+    monkeypatch.setattr(ClassifierOptimizer, "fit", spy)
+    opt = Optimizer("KNeighborsClassifier", n_trials=3, cv=3, random_state=0)
+    scores = opt.nested_score(pd.DataFrame(X, columns=list("abcd")), pd.Series(y, index=range(500, 700)),
+                              outer_cv=4, groups=pd.Series(groups))
+    assert scores.shape == (4,) and scores.mean() < 0.75
+    assert len(seen) == 4
+    for inner_groups, inner_splits in seen:
+        assert _split_groups(inner_splits, inner_groups)
+    # each group is held out by exactly one outer fold
+    assert sum(len(set(g)) for g, _ in seen) == 3 * 40
+
+
+def test_groups_with_splitters(grouped_data):
+    from sklearn.model_selection import GroupKFold, KFold, LeaveOneGroupOut
+    X, y, groups = grouped_data
+    few = np.array([int(g[1:]) % 4 for g in groups])
+    opt = Optimizer("GaussianNB", n_trials=2, cv=LeaveOneGroupOut()).fit(X, y, groups=few)
+    assert len(opt._optimizer._make_cv()) == 4
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        Optimizer("GaussianNB", n_trials=2, cv=GroupKFold(3)).fit(X, y, groups=groups)
+    with pytest.warns(UserWarning, match="same group"):
+        Optimizer("GaussianNB", n_trials=2, cv=KFold(3)).fit(X, y, groups=groups)
+
+
+@pytest.mark.parametrize("bad, message", [
+    (lambda g: g[:-1], "entries"),
+    (lambda g: np.array([None, *g[1:]], dtype=object), "missing"),
+    (lambda g: np.r_[np.nan, np.arange(1, len(g))], "missing"),
+    (lambda g: np.arange(len(g)) % 3, "Cannot build 5 folds from 3"),
+])
+def test_invalid_groups_raise(grouped_data, bad, message):
+    X, y, groups = grouped_data
+    for est in (Optimizer("GaussianNB", n_trials=1),
+                AlgorithmBenchmark("classification", algorithms=["GaussianNB"], n_trials=1)):
+        with pytest.raises(ValueError, match=message):
+            est.fit(X, y, groups=bad(groups))
+
+
+def test_groups_in_pipeline_and_benchmark(grouped_data):
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    X, y, groups = grouped_data
+    pipe = Pipeline([("scaler", StandardScaler()), ("opt", Optimizer("KNeighborsClassifier", n_trials=3))])
+    assert pipe.fit(X, y, opt__groups=groups).named_steps["opt"].best_score_ < 0.75
+
+    bench = AlgorithmBenchmark("classification", algorithms=["KNeighborsClassifier", "GaussianNB"], n_trials=3)
+    bench.fit(X, y, groups=groups)
+    folds = [o._optimizer._make_cv() for o in bench.optimizers_.values()]
+    assert _split_groups(folds[0], groups)
+    for (_, a), (_, b) in zip(*folds):
+        np.testing.assert_array_equal(a, b)
+    assert bench.best_score_ < 0.75
+    finalist = bench.optimizers_["KNeighborsClassifier"]
+    assert finalist.nested_score(X, y, outer_cv=3, groups=groups).mean() < 0.75

@@ -68,6 +68,30 @@ import importlib.util as _importlib_util
 INTERPRET_AVAILABLE = _importlib_util.find_spec("interpret") is not None
 IMODELS_AVAILABLE = _importlib_util.find_spec("imodels") is not None
 
+# LogisticRegression's signature is the reference for sklearn's generation:
+#   < 1.8   penalty is a real parameter
+#   1.8-1.9 penalty deprecated, l1_ratio + C used instead
+#   >= 1.10 penalty removed and C deprecated in favour of alpha = 1/C
+_LOGREG_PARAMS = inspect.signature(LogisticRegression).parameters
+_LOGREG_HAS_PENALTY = "penalty" in _LOGREG_PARAMS
+_LOGREG_HAS_ALPHA = "alpha" in _LOGREG_PARAMS
+# sklearn's own default ("lbfgs", or "auto" from 1.10 on), so it stays reachable.
+_LOGREG_DEFAULT_SOLVER = _LOGREG_PARAMS["solver"].default
+_LOGREG_SOLVERS = sorted({_LOGREG_DEFAULT_SOLVER, "lbfgs", "newton-cg", "saga"})
+
+if IMODELS_AVAILABLE and not _LOGREG_HAS_PENALTY:
+    # imodels <= 3.0.4 evaluates LogisticRegression(penalty=...) at import time, which
+    # sklearn >= 1.10 rejects with TypeError, so `import imodels` fails outright. Do not
+    # advertise algorithms whose every trial would fail; a later imodels is trusted.
+    try:
+        from importlib.metadata import version as _pkg_version
+
+        _imodels_version = tuple(int(part) for part in _pkg_version("imodels").split(".")[:3]
+                                 if part.isdigit())
+    except Exception:  # pragma: no cover - missing or unparsable metadata
+        _imodels_version = ()
+    IMODELS_AVAILABLE = _imodels_version > (3, 0, 4)
+
 try:
     import frlearn  # noqa: F401  (fuzzy-rough-learn, optional)
 
@@ -83,12 +107,18 @@ def _make_logistic_regression(**kwargs):
     ``l1_ratio`` + ``C``. Older sklearn only honours ``l1_ratio`` when
     ``penalty="elasticnet"``; passing ``l1_ratio`` alone is accepted but silently
     ignored (penalty stays "l2"), so the API generation is detected from the
-    constructor signature rather than by catching a TypeError. The signature also
-    covers releases where ``penalty`` is removed altogether (announced for 1.10).
+    constructor signature rather than by catching a TypeError.
+
+    ``C`` is the search-space parameter in every sklearn version, so ``best_params_``
+    stays comparable; from 1.10 on it is translated to the ``alpha = 1 / C`` that
+    replaced it.
     """
-    penalty = inspect.signature(LogisticRegression).parameters.get("penalty")
-    if penalty is None or penalty.default == "deprecated":
-        # sklearn >= 1.8: l1_ratio is used directly, no penalty param
+    if _LOGREG_HAS_ALPHA:
+        # sklearn >= 1.10: C is deprecated, alpha = 1 / C is the documented equivalent.
+        kwargs["alpha"] = 1.0 / kwargs.pop("C", 1.0)
+        return LogisticRegression(**kwargs)
+    if not _LOGREG_HAS_PENALTY or _LOGREG_PARAMS["penalty"].default == "deprecated":
+        # sklearn 1.8-1.9: l1_ratio is used directly, no penalty param
         return LogisticRegression(**kwargs)
     # sklearn < 1.8: translate l1_ratio back to penalty
     l1_ratio = kwargs.pop("l1_ratio", 0.0)
@@ -667,7 +697,7 @@ _DEFAULT_PARAMS = {
     "LDA": dict(solver="svd"),
     "GaussianProcessClassifier": dict(kernel="default", n_restarts_optimizer=0),
     "LinearSVC": dict(C=1.0, loss="squared_hinge", penalty="l2"),
-    "LogisticRegression": dict(C=1.0, solver="lbfgs"),
+    "LogisticRegression": dict(C=1.0, solver=_LOGREG_DEFAULT_SOLVER),
     "RidgeClassifier": dict(alpha=1.0),
     "DecisionTreeClassifier": dict(_TREE_DEFAULTS, criterion="gini"),
     "SGDClassifier": dict(loss="hinge", penalty="l2", alpha=1e-4, learning_rate="optimal"),
@@ -724,7 +754,58 @@ def _materialize_splits(cv):
     return splits
 
 
-def _nested_cv_score(estimator, X, y, scoring, outer_cv, random_state, stratify):
+def _make_splitter(n_splits, stratify, random_state, grouped=False):
+    """Shuffled, seeded K-fold splitter: stratified for classifiers, group-aware on request."""
+    from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
+
+    if grouped and not stratify:
+        try:
+            return GroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+        except TypeError:  # sklearn < 1.6: GroupKFold cannot shuffle, folds are deterministic
+            return GroupKFold(n_splits=n_splits)
+    cls = StratifiedGroupKFold if grouped else StratifiedKFold if stratify else KFold
+    return cls(n_splits=n_splits, shuffle=True, random_state=random_state)
+
+
+def _check_groups(groups, X):
+    """Validate group labels: one non-missing label per row, as a 1-D array."""
+    from sklearn.utils import column_or_1d
+    from sklearn.utils.validation import _num_samples
+
+    groups = column_or_1d(groups)
+    if len(groups) != _num_samples(X):
+        raise ValueError(f"groups has {len(groups)} entries, but X has {_num_samples(X)} samples.")
+    if any(g is None or g != g for g in groups.tolist()):
+        raise ValueError("groups contains missing values; give every sample a group label.")
+    return groups
+
+
+def _group_splits(cv, X, y, groups, stratify, random_state):
+    """List of (train, test) index pairs for grouped data.
+
+    An int ``cv`` builds a group-aware K-fold. A splitter receives ``groups``; an
+    iterable of splits is taken as given. Warns if a group ends up on both sides of a
+    split, which means ``cv`` ignores groups and the scores would be inflated.
+    """
+    if isinstance(cv, int):
+        n_groups = len(set(groups.tolist()))
+        if n_groups < cv:
+            raise ValueError(f"Cannot build {cv} folds from {n_groups} distinct group(s).")
+        cv = _make_splitter(cv, stratify, random_state, grouped=True)
+    splits = _materialize_splits(cv)
+    if splits is None:
+        splits = list(cv.split(X, y, groups))
+    if any(np.isin(groups[test], groups[train]).any() for train, test in splits):
+        warnings.warn(
+            "groups were given, but cv puts samples of the same group in both the training "
+            "and the test part of a split. Use an int cv or a group-aware splitter "
+            "(e.g. GroupKFold) to avoid information leakage.",
+            UserWarning, stacklevel=2,
+        )
+    return splits
+
+
+def _nested_cv_score(estimator, X, y, scoring, outer_cv, random_state, stratify, groups=None):
     """Unbiased generalization estimate via nested cross-validation.
 
     Clones ``estimator`` (an unfitted optimizer) and evaluates it with
@@ -732,14 +813,27 @@ def _nested_cv_score(estimator, X, y, scoring, outer_cv, random_state, stratify)
     hyperparameter search on the outer-training data and scores on the held-out
     outer fold. The hyperparameters are therefore never selected on the data they
     are scored on, so the result is not contaminated by the search (unlike
-    ``best_score_``). Returns the array of per-fold scores.
+    ``best_score_``). With ``groups``, both the outer folds and each inner search keep
+    groups intact. Returns the array of per-fold scores.
     """
     from sklearn.base import clone
-    from sklearn.model_selection import cross_val_score, StratifiedKFold, KFold
+
+    if groups is not None:
+        from sklearn.metrics import check_scoring
+        from sklearn.utils import _safe_indexing
+
+        groups = _check_groups(groups, X)
+        scores = []
+        for train, test in _group_splits(outer_cv, X, y, groups, stratify, random_state):
+            est = clone(estimator).fit(
+                _safe_indexing(X, train), _safe_indexing(y, train), groups=groups[train]
+            )
+            scorer = check_scoring(est, scoring=scoring)
+            scores.append(scorer(est, _safe_indexing(X, test), _safe_indexing(y, test)))
+        return np.array(scores)
 
     if isinstance(outer_cv, int):
-        splitter_cls = StratifiedKFold if stratify else KFold
-        outer_cv = splitter_cls(n_splits=outer_cv, shuffle=True, random_state=random_state)
+        outer_cv = _make_splitter(outer_cv, stratify, random_state)
 
     return cross_val_score(
         clone(estimator), X, y, cv=outer_cv, scoring=scoring, n_jobs=1, error_score="raise"
@@ -859,28 +953,34 @@ class OptimizerBase(BaseEstimator):
         reproducible and not biased by row order. A splitter object passed as
         ``cv`` is returned unchanged.
         """
+        splits = getattr(self, "_cv_splits_", None)
+        if splits is not None:
+            return splits
         if not isinstance(self.cv, int):
-            splits = getattr(self, "_cv_splits_", None)
-            return self.cv if splits is None else splits
-        from sklearn.model_selection import StratifiedKFold, KFold
+            return self.cv
         # With random_state=None the seed is drawn once per fit() (see _init_cv_seed),
         # so every trial is scored on the same folds and trials stay comparable.
         seed = getattr(self, "_cv_seed_", self.random_state)
-        if getattr(self, "_estimator_type", None) == "classifier":
-            return StratifiedKFold(n_splits=self.cv, shuffle=True, random_state=seed)
-        return KFold(n_splits=self.cv, shuffle=True, random_state=seed)
+        return _make_splitter(self.cv, self._estimator_type == "classifier", seed)
 
-    def _init_cv_seed(self):
+    def _init_cv_seed(self, X=None, y=None, groups=None):
         """Fix the CV folds for this fit.
 
         Draws the shuffling seed (random if random_state is None) and materializes an
         iterable of splits, since a generator would be exhausted by the first trial.
+        With ``groups`` the group-aware splits are computed once and used by every trial.
         """
-        self._cv_splits_ = _materialize_splits(self.cv)
         if self.random_state is None:
             self._cv_seed_ = int(np.random.randint(0, 2**31 - 1))
         else:
             self._cv_seed_ = self.random_state
+        if groups is None:
+            self._cv_splits_ = _materialize_splits(self.cv)
+        else:
+            self._cv_splits_ = _group_splits(
+                self.cv, X, y, _check_groups(groups, X),
+                self._estimator_type == "classifier", self._cv_seed_,
+            )
 
     def _finite_arg(self):
         """Value for sklearn's finite-check kwarg: allow NaN for NaN-native models."""
@@ -981,7 +1081,7 @@ class OptimizerBase(BaseEstimator):
         scaler = StandardScaler(with_mean=not issparse(X))
         return Pipeline([("scaler", scaler), ("model", model)])
 
-    def nested_score(self, X, y, outer_cv=5):
+    def nested_score(self, X, y, outer_cv=5, groups=None):
         """Unbiased generalization estimate via nested cross-validation.
 
         ``best_score_`` is the maximum inner-CV score over all trials and is
@@ -993,10 +1093,11 @@ class OptimizerBase(BaseEstimator):
 
         This is expensive: it runs ``outer_cv`` full optimizations. Does not
         require the optimizer to be fitted first. Returns the array of per-fold
-        scores; take ``.mean()`` for a point estimate.
+        scores; take ``.mean()`` for a point estimate. With ``groups``, no group is
+        split in the outer folds or in any inner search.
         """
         stratify = getattr(self, "_estimator_type", None) == "classifier"
-        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify)
+        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify, groups)
 
     def _get_optuna_verbosity_level(self):
         """Resolve verbose setting to an Optuna logging level."""
@@ -1444,10 +1545,11 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
 
         elif self.algorithm == "LogisticRegression":
             C = trial.suggest_float("C", 1e-4, 1e2, log=True)
-            solver = trial.suggest_categorical("solver", ["lbfgs", "newton-cg", "saga"])
+            solver = trial.suggest_categorical("solver", _LOGREG_SOLVERS)
 
-            # Only saga supports elastic net (l1_ratio between 0 and 1)
-            # lbfgs/newton-cg only support l2 (l1_ratio=0)
+            # Only saga supports elastic net (l1_ratio between 0 and 1);
+            # lbfgs/newton-cg only support l2 (l1_ratio=0), and "auto" picks a solver
+            # from l1_ratio itself, so it is left at 0 here too.
             if solver == "saga":
                 l1_ratio = trial.suggest_float("l1_ratio", 0.0, 1.0)
             else:
@@ -1619,7 +1721,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         trial.set_user_attr("cv_std", float(scores.std()))
         return scores.mean()
 
-    def fit(self, X, y):
+    def fit(self, X, y, groups=None):
         """
         Fit the optimizer to find the best hyperparameters.
 
@@ -1629,6 +1731,11 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
             Training features
         y : array-like of shape (n_samples,)
             Target values
+        groups : array-like of shape (n_samples,), default=None
+            Group label per sample (patient, batch, chemical scaffold, ...). Samples
+            sharing a label are never split between training and validation: an int
+            ``cv`` becomes a shuffled StratifiedGroupKFold (classification) or
+            GroupKFold (regression), and a splitter object receives the labels.
 
         Returns
         -------
@@ -1651,7 +1758,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
 
         # Store feature information
         self.n_features_in_ = X.shape[1]
-        self._init_cv_seed()
+        self._init_cv_seed(X, y, groups)
 
         # Create and run the study
         start_time = time.time()
@@ -2233,7 +2340,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         trial.set_user_attr("cv_std", float(scores.std()))
         return scores.mean()
 
-    def fit(self, X, y):
+    def fit(self, X, y, groups=None):
         """
         Fit the optimizer to find the best hyperparameters.
 
@@ -2243,6 +2350,11 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
             Training features
         y : array-like of shape (n_samples,)
             Target values
+        groups : array-like of shape (n_samples,), default=None
+            Group label per sample (patient, batch, chemical scaffold, ...). Samples
+            sharing a label are never split between training and validation: an int
+            ``cv`` becomes a shuffled StratifiedGroupKFold (classification) or
+            GroupKFold (regression), and a splitter object receives the labels.
 
         Returns
         -------
@@ -2264,7 +2376,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
 
         # Store feature information
         self.n_features_in_ = X.shape[1]
-        self._init_cv_seed()
+        self._init_cv_seed(X, y, groups)
 
         # Create and run the study
         start_time = time.time()
@@ -2603,10 +2715,14 @@ class Optimizer(BaseEstimator):
         tags.regressor_tags = inner.regressor_tags
         return tags
 
-    def fit(self, X, y):
-        """Fit the optimizer"""
+    def fit(self, X, y, groups=None):
+        """Fit the optimizer.
+
+        ``groups`` (one label per sample, optional) keeps samples with the same label
+        in the same CV fold; see ``ClassifierOptimizer.fit``.
+        """
         try:
-            self._optimizer.fit(X, y)
+            self._optimizer.fit(X, y, groups=groups)
         except Exception:
             # Keep the failed study reachable for diagnosis.
             if hasattr(self._optimizer, "study_"):
@@ -2653,7 +2769,7 @@ class Optimizer(BaseEstimator):
         """Return the score of the model on the test data"""
         return self._optimizer.score(X, y)
 
-    def nested_score(self, X, y, outer_cv=5):
+    def nested_score(self, X, y, outer_cv=5, groups=None):
         """Unbiased generalization estimate via nested cross-validation.
 
         ``best_score_`` is optimistically biased because the hyperparameters are
@@ -2661,9 +2777,10 @@ class Optimizer(BaseEstimator):
         whole optimizer independently on each outer training fold and scores on the
         held-out fold, so the search never sees the data it is judged on. Runs
         ``outer_cv`` full optimizations (expensive) and returns the per-fold scores.
+        With ``groups``, no group is split in the outer folds or in any inner search.
         """
         stratify = self._estimator_type == "classifier"
-        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify)
+        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify, groups)
 
     def get_params(self, deep=True):
         """Get parameters for this estimator"""
@@ -2833,7 +2950,7 @@ class AlgorithmBenchmark:
         self.include_dummy = include_dummy
         self.scale = scale
 
-    def _run_dummy(self, X, y):
+    def _run_dummy(self, X, y, groups=None):
         """Evaluate the dummy baseline via cross-validation (no Optuna)."""
         import time as _time
         from sklearn.model_selection import cross_val_score
@@ -2850,6 +2967,8 @@ class AlgorithmBenchmark:
 
         # The shared splitter built in fit(), so the dummy sees the Optimizers' folds.
         cv = self._shared_cv()
+        if groups is not None and hasattr(cv, "split"):
+            cv = list(cv.split(X, y, groups))
 
         scoring = self.scoring or ("accuracy" if self.task == "classification" else "r2")
         t0 = _time.monotonic()
@@ -2883,25 +3002,23 @@ class AlgorithmBenchmark:
                 "_is_dummy": True,
             }
 
-    def _make_shared_cv(self):
+    def _make_shared_cv(self, grouped=False):
         """Build the single splitter every algorithm and the dummy are scored on.
 
-        An int ``cv`` becomes a shuffled StratifiedKFold/KFold with a fixed integer
+        An int ``cv`` becomes a shuffled StratifiedKFold/KFold (or, for grouped data,
+        StratifiedGroupKFold/GroupKFold) with a fixed integer
         seed (``random_state``, or one drawn now when it is None). A splitter with an
         integer seed yields identical folds on every ``split()`` call, so passing the
         same object to every Optimizer aligns their folds without also pinning the
         Optuna sampler seeds. A splitter object passed as ``cv`` is used as-is.
         """
-        from sklearn.model_selection import StratifiedKFold, KFold
-
         if not isinstance(self.cv, int):
             splits = _materialize_splits(self.cv)
             return self.cv if splits is None else splits
         seed = self.random_state
         if seed is None:
             seed = int(np.random.randint(0, 2**31 - 1))
-        splitter_cls = StratifiedKFold if self.task == "classification" else KFold
-        return splitter_cls(n_splits=self.cv, shuffle=True, random_state=seed)
+        return _make_splitter(self.cv, self.task == "classification", seed, grouped)
 
     def _shared_cv(self):
         """The splitter for this fit (built lazily if _run_* is called directly)."""
@@ -2909,7 +3026,7 @@ class AlgorithmBenchmark:
             self.cv_ = self._make_shared_cv()
         return self.cv_
 
-    def _run_one(self, algorithm, X, y):
+    def _run_one(self, algorithm, X, y, groups=None):
         """Fit a single Optimizer and return a result dict."""
         import time as _time
         opt = Optimizer(
@@ -2928,7 +3045,7 @@ class AlgorithmBenchmark:
         )
         t0 = _time.monotonic()
         try:
-            opt.fit(X, y)
+            opt.fit(X, y, groups=groups)
             elapsed = _time.monotonic() - t0
             return {
                 "algorithm": algorithm,
@@ -2951,7 +3068,7 @@ class AlgorithmBenchmark:
                 "optimizer": None,
             }
 
-    def fit(self, X, y):
+    def fit(self, X, y, groups=None):
         """
         Run the benchmark on data ``(X, y)``.
 
@@ -2959,6 +3076,9 @@ class AlgorithmBenchmark:
         ----------
         X : array-like of shape (n_samples, n_features)
         y : array-like of shape (n_samples,)
+        groups : array-like of shape (n_samples,), default=None
+            Group label per sample; samples sharing a label stay in the same fold
+            for every algorithm and for the dummy baseline.
 
         Returns
         -------
@@ -2968,14 +3088,18 @@ class AlgorithmBenchmark:
 
         # One splitter for the whole benchmark, built before the (possibly
         # process-parallel) runs so every worker receives the same seeded object.
-        self.cv_ = self._make_shared_cv()
+        if groups is not None:
+            groups = _check_groups(groups, X)
+            if isinstance(self.cv, int) and len(set(groups.tolist())) < self.cv:
+                raise ValueError(f"Cannot build {self.cv} folds from {len(set(groups.tolist()))} distinct group(s).")
+        self.cv_ = self._make_shared_cv(grouped=groups is not None)
 
         results = Parallel(n_jobs=self.n_jobs_algorithms)(
-            delayed(self._run_one)(alg, X, y) for alg in self.algorithms
+            delayed(self._run_one)(alg, X, y, groups) for alg in self.algorithms
         )
 
         if self.include_dummy:
-            results.append(self._run_dummy(X, y))
+            results.append(self._run_dummy(X, y, groups))
 
         self.results_ = results
 

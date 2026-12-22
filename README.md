@@ -289,6 +289,7 @@ Caveats:
 
 - **EBMs are main-effects-only.** OptuML trains EBMs with `interactions=0`, `outer_bags=4` and `n_jobs=1`. Pairwise-interaction detection made each CV fit 10-50x slower (over 4 minutes per 5-fold CV on breast cancer with library defaults), so EBM's default `"3x"` interactions are intentionally not searched.
 - **NaN:** only EBM accepts `NaN` in `X`; RuleFit and FIGS reject it.
+- **RuleFit and FIGS need scikit-learn < 1.10.** imodels 3.0.4 builds a `LogisticRegression(penalty=...)` while being imported, and scikit-learn removed `penalty` in 1.10, so `import imodels` fails outright. OptuML detects this and simply does not list `RuleFitClassifier`, `RuleFitRegressor`, `FIGSClassifier` or `FIGSRegressor`; everything else is unaffected. Pin `scikit-learn<1.10` if you need them, or install a release of imodels later than 3.0.4 once one fixes this.
 - **Multiclass RuleFit:** imodels' RuleFit is binary-only, so OptuML wraps `RuleFitClassifier` in a `OneVsRestClassifier` (one rule set per class, in `best_estimator_.estimators_`). With two classes this is a single RuleFit model.
 - **RuleFit is slow-ish.** Each fit takes about 1-4 s because of its inner Lasso path, so 50+ trials take minutes.
 
@@ -378,6 +379,26 @@ print(f"Optimistic best_score_: {optimizer.best_score_:.3f}")  # typically highe
 ```
 
 It does not require `fit()` to have been called (it refits internally). Reproducible folds come from `random_state`; cross-validation always uses a shuffled, seeded `StratifiedKFold`/`KFold`, and you may also pass a splitter object as `cv`.
+
+### Grouped Data
+
+If several samples come from the same source (repeated measurements of one patient, one batch, compounds sharing a chemical scaffold), random folds put near-duplicates on both sides of a split and inflate the scores. Pass `groups`, one label per sample, to keep each group in a single fold:
+
+```python
+optimizer = Optimizer(algorithm="RandomForestClassifier", n_trials=50, random_state=42)
+
+optimizer.fit(X, y, groups=scaffold_ids)
+scores = optimizer.nested_score(X, y, groups=scaffold_ids)   # outer and inner folds both respect groups
+
+AlgorithmBenchmark(task="classification").fit(X, y, groups=scaffold_ids)
+pipe.fit(X, y, optimizer__groups=scaffold_ids)               # inside a Pipeline (step named "optimizer")
+```
+
+An int `cv` becomes a shuffled `StratifiedGroupKFold` (classification) or `GroupKFold` (regression; not shuffled on scikit-learn < 1.6). Splitters such as `GroupKFold` or `LeaveOneGroupOut` can be passed as `cv` and receive the labels. If the given `cv` splits a group between training and test anyway, a warning is raised.
+
+- Your held-out test set must be split by group too, e.g. with `GroupShuffleSplit`.
+- Use `nested_score(..., groups=...)` rather than `cross_val_score(optimizer, ..., groups=...)`: by default scikit-learn gives the groups only to the outer splitter, so the inner search would not see them.
+- Validation splits that a model makes internally (MLP or HistGradientBoosting early stopping, RuleFit's Lasso path) do not see the groups. This can affect how well a model is fitted, but not the validity of the scores.
 
 ### Timeout Protection
 
@@ -608,10 +629,10 @@ Specialized optimizer for regression algorithms with appropriate default scoring
 
 | Method                 | Description                        | Available For    |
 | ---------------------- | ---------------------------------- | ---------------- |
-| `fit(X, y)`            | Optimize hyperparameters and train | All              |
+| `fit(X, y, groups=None)` | Optimize hyperparameters and train | All              |
 | `predict(X)`           | Make predictions                   | All              |
 | `score(X, y)`          | Evaluate model (accuracy / R²)†    | All              |
-| `nested_score(X, y)`   | Unbiased estimate via nested CV    | All              |
+| `nested_score(X, y, groups=None)` | Unbiased estimate via nested CV    | All              |
 | `predict_proba(X)`     | Predict class probabilities        | Classifiers      |
 | `decision_function(X)` | Get decision values                | Some classifiers |
 | `get_params()`         | Get optimizer parameters           | All              |
@@ -643,6 +664,11 @@ The error quotes the most common failure; every trial's reason is in
 ```python
 optimizer = Optimizer(algorithm="SVC", cv_timeout=300, cv=3)
 ```
+
+### Issue: RuleFit / FIGS missing although imodels is installed
+On scikit-learn >= 1.10 imodels 3.0.4 cannot be imported at all (it uses the removed
+`penalty` argument), so OptuML leaves those four algorithms out of the supported list.
+Pin `scikit-learn<1.10` to get them back.
 
 ### Issue: CatBoost/XGBoost/LightGBM/fuzzy-rough-learn/interpret/imodels not available
 **Solution**: Install optional dependencies:

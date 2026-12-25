@@ -9,6 +9,9 @@ Runs benchmarks and saves two CSVs to ``benchmark/results/``:
   of every trial plus the best-so-far value), used to plot how much the
   optimization gains over the default hyperparameters as trials accumulate.
 
+The two toxicology datasets (SMILES in ``examples/tox/``) need RDKit; without it they are
+skipped with a message and the rest of the benchmark still runs.
+
 To generate plots and markdown:
     python benchmark/benchmark-plot.py
 
@@ -24,12 +27,17 @@ import os
 import sys
 import time
 import warnings
+from typing import Callable, NamedTuple
+
 import numpy as np
 import optuna
 from sklearn.datasets import (
     load_iris, load_wine, load_diabetes, load_breast_cancer, make_classification, make_friedman1,
 )
-from sklearn.model_selection import train_test_split, cross_val_score, StratifiedKFold, KFold
+from sklearn.metrics import get_scorer
+from sklearn.model_selection import (
+    GroupShuffleSplit, train_test_split, cross_val_score,
+)
 
 # Default-parameter estimator classes
 from sklearn.svm import SVC, SVR, LinearSVC, LinearSVR
@@ -86,7 +94,20 @@ from optuml.optuml import (
     FRNNRegressor,
     _make_ebm,
     _make_imodels,
+    _make_splitter,
 )
+
+# RDKit is needed only for the two toxicology datasets (SMILES input); everything
+# else runs without it.
+try:
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import Descriptors, rdFingerprintGenerator
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+
+    RDKIT_AVAILABLE = True
+    RDLogger.DisableLog("rdApp.*")
+except ImportError:
+    RDKIT_AVAILABLE = False
 
 # Suppress noisy warnings
 warnings.filterwarnings("ignore")
@@ -102,10 +123,11 @@ FULL_TRIALS = 50
 PER_ALGO_TIMEOUT = 60  # seconds per optimization run
 
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "results")
+TOX_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, "examples", "tox"))
 
 
 
-def _load_synthetic_classification(return_X_y=True):
+def _load_synthetic_classification():
     """Harder classification task: Iris/Wine/Breast Cancer are near-saturated
     (accuracy ~0.95-1.0 with defaults), which leaves little room to show tuning
     gains. Label noise, overlapping classes and uninformative features do."""
@@ -115,21 +137,99 @@ def _load_synthetic_classification(return_X_y=True):
     )
 
 
-def _load_friedman1(return_X_y=True):
+def _load_friedman1():
     """Non-linear regression (Friedman #1) with 5 noise features; offline and deterministic."""
     return make_friedman1(n_samples=500, n_features=10, noise=1.0, random_state=RANDOM_STATE)
 
 
+# --- Toxicology datasets (SMILES -> RDKit features, grouped by scaffold) ------
+# Same featurization and grouping as examples/tox/scaffold_cross_validation.ipynb.
+
+MIN_BIT_COUNT = 10  # drop Morgan bits set in fewer molecules than this
+
+_TOX_DESCRIPTORS = (
+    "MolWt", "MolLogP", "TPSA", "NumHDonors", "NumHAcceptors",
+    "NumRotatableBonds", "RingCount", "NumAromaticRings", "FractionCSP3", "HeavyAtomCount",
+)
+
+
+def _load_tox(filename):
+    """SMILES/activity CSV -> (X, y, scaffold groups).
+
+    Features: Morgan fingerprint (radius 2, 1024 bits, bits set in >= MIN_BIT_COUNT
+    molecules) plus ten physicochemical descriptors. Groups: Bemis-Murcko scaffold,
+    with each acyclic molecule in a group of its own (its scaffold string is empty,
+    so lumping them together would declare hundreds of unrelated compounds a family).
+    Rows with an unparsable SMILES or a non-numeric activity are dropped.
+    """
+    if not RDKIT_AVAILABLE:
+        raise RuntimeError("RDKit is required for the toxicology datasets: conda install -c conda-forge rdkit")
+
+    smiles, activity = [], []
+    with open(os.path.join(TOX_DIR, filename), newline="") as fh:
+        for row in csv.DictReader(fh):
+            try:
+                value = float(row["activity"])
+            except (TypeError, ValueError):
+                continue  # malformed record (a few lines of tox24-ttr.csv are merged)
+            smiles.append(row["SMILES"])
+            activity.append(value)
+
+    mols = [Chem.MolFromSmiles(s) for s in smiles]
+    keep_rows = [i for i, m in enumerate(mols) if m is not None]
+    mols = [mols[i] for i in keep_rows]
+    y = np.array([activity[i] for i in keep_rows], dtype=float)
+
+    morgan = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=1024)
+    fp = np.array([morgan.GetFingerprintAsNumPy(m) for m in mols], dtype=np.uint8)
+    keep_bits = fp.sum(axis=0) >= MIN_BIT_COUNT
+    funcs = [getattr(Descriptors, name) for name in _TOX_DESCRIPTORS]
+    desc = np.array([[f(m) for f in funcs] for m in mols], dtype=float)
+    X = np.hstack([fp[:, keep_bits].astype(float), desc])
+
+    scaffolds = [MurckoScaffold.MurckoScaffoldSmiles(mol=m, includeChirality=False) for m in mols]
+    groups = np.array([s if s else f"acyclic_{i}" for i, s in enumerate(scaffolds)])
+
+    dropped = len(smiles) - len(mols)
+    print(f"    {filename}: {len(mols)} molecules "
+          f"({dropped} unparsable dropped), {X.shape[1]} features, "
+          f"{len(set(groups.tolist()))} scaffold groups")
+    return X, y, groups
+
+
+def _load_tox21():
+    """Tox21 NR-AhR (aryl hydrocarbon receptor activation), binary classification."""
+    X, y, groups = _load_tox("tox21-nr-ahr.csv")
+    return X, y.astype(int), groups
+
+
+def _load_tox24():
+    """Tox24 TTR (transthyretin binding), regression."""
+    return _load_tox("tox24-ttr.csv")
+
+
+class Dataset(NamedTuple):
+    """A benchmark dataset: a loader, the metric to optimize and score with, and
+    whether the loader also returns group labels (grouped CV + grouped test split)."""
+
+    load: Callable          # () -> (X, y) or (X, y, groups)
+    scoring: str
+    grouped: bool = False
+    needs_rdkit: bool = False
+
+
 CLASSIFICATION_DATASETS = {
-    "Iris": load_iris,
-    "Wine": load_wine,
-    "Breast Cancer": load_breast_cancer,
-    "Synthetic 3-class": _load_synthetic_classification,
+    "Iris": Dataset(lambda: load_iris(return_X_y=True), "accuracy"),
+    "Wine": Dataset(lambda: load_wine(return_X_y=True), "accuracy"),
+    "Breast Cancer": Dataset(lambda: load_breast_cancer(return_X_y=True), "accuracy"),
+    "Synthetic 3-class": Dataset(_load_synthetic_classification, "accuracy"),
+    "Tox21 NR-AhR": Dataset(_load_tox21, "roc_auc", grouped=True, needs_rdkit=True),
 }
 
 REGRESSION_DATASETS = {
-    "Diabetes": load_diabetes,
-    "Friedman1": _load_friedman1,
+    "Diabetes": Dataset(lambda: load_diabetes(return_X_y=True), "r2"),
+    "Friedman1": Dataset(_load_friedman1, "r2"),
+    "Tox24 TTR": Dataset(_load_tox24, "r2", grouped=True, needs_rdkit=True),
 }
 
 # The benchmarked algorithms are whatever OptuML supports in this environment
@@ -218,13 +318,32 @@ check_factories()
 # ---------------------------------------------------------------------------
 
 
-def _make_cv(task):
+def _make_cv(task, grouped=False):
     """Same shuffled, seeded splitter OptuML builds for an int ``cv``."""
-    cls = StratifiedKFold if task == "classification" else KFold
-    return cls(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
+    return _make_splitter(CV_FOLDS, task == "classification", RANDOM_STATE, grouped=grouped)
 
 
-def score_default(algo_name, X_train, y_train, X_test, y_test, scoring, task):
+def _unpack(loaded):
+    """Loader output -> (X, y, groups|None)."""
+    X, y, *rest = loaded
+    return X, y, rest[0] if rest else None
+
+
+def _split(X, y, groups, task):
+    """80/20 hold-out. With groups, whole groups are held out (GroupShuffleSplit), so
+    the test set is new chemistry rather than analogues of the training molecules."""
+    if groups is None:
+        stratify = y if task == "classification" else None
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.2, random_state=RANDOM_STATE, stratify=stratify
+        )
+        return X_train, X_test, y_train, y_test, None
+    train, test = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=RANDOM_STATE)
+                       .split(X, y, groups))
+    return X[train], X[test], y[train], y[test], groups[train]
+
+
+def score_default(algo_name, X_train, y_train, X_test, y_test, scoring, task, groups=None):
     """Evaluate an algorithm with default hyperparameters.
 
     The default estimator is wrapped with OptuML's own scaling logic (StandardScaler
@@ -234,16 +353,16 @@ def score_default(algo_name, X_train, y_train, X_test, y_test, scoring, task):
     model = DEFAULT_FACTORIES[algo_name](RANDOM_STATE)
     inner = Optimizer(algorithm=algo_name, random_state=RANDOM_STATE)._optimizer
     model = inner._wrap_model(model, X_train)
-    cv = _make_cv(task)
+    cv = _make_cv(task, grouped=groups is not None)
     t0 = time.time()
-    cv_scores = cross_val_score(model, X_train, y_train, cv=cv, scoring=scoring)
+    cv_scores = cross_val_score(model, X_train, y_train, groups=groups, cv=cv, scoring=scoring)
     model.fit(X_train, y_train)
-    test_score = model.score(X_test, y_test)
+    test_score = get_scorer(scoring)(model, X_test, y_test)
     elapsed = time.time() - t0
     return cv_scores.mean(), test_score, elapsed
 
 
-def score_optuml(algorithm, X_train, y_train, X_test, y_test, scoring, cv, n_trials):
+def score_optuml(algorithm, X_train, y_train, X_test, y_test, scoring, cv, n_trials, groups=None):
     """Evaluate an algorithm with OptuML optimization."""
     opt = Optimizer(
         algorithm=algorithm,
@@ -255,10 +374,12 @@ def score_optuml(algorithm, X_train, y_train, X_test, y_test, scoring, cv, n_tri
         cv_timeout=30,
     )
     t0 = time.time()
-    opt.fit(X_train, y_train)
-    test_score = opt.score(X_test, y_test)
+    opt.fit(X_train, y_train, groups=groups)
+    # Not opt.score(): sklearn's score() is always accuracy / R^2, which would not be
+    # comparable with a CV score measured in another metric (e.g. roc_auc).
+    test_score = get_scorer(scoring)(opt, X_test, y_test)
     elapsed = time.time() - t0
-    return opt.best_score_, test_score, elapsed, opt.study_
+    return opt.best_score_, opt.best_score_std_, test_score, elapsed, opt.study_
 
 
 def study_trajectory(study):
@@ -289,29 +410,33 @@ def study_trajectory(study):
     return rows
 
 
-def run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring):
+def run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring, groups=None):
     """Run default + quick + full for a single algorithm, with progress output."""
     sys.stdout.write(f"  {algo_name}... ")
     sys.stdout.flush()
 
     # Default
     try:
-        def_cv, def_test, def_time = score_default(algo_name, X_train, y_train, X_test, y_test, scoring, task)
+        def_cv, def_test, def_time = score_default(
+            algo_name, X_train, y_train, X_test, y_test, scoring, task, groups)
     except Exception as e:
         def_cv, def_test, def_time = float("nan"), float("nan"), 0.0
         sys.stdout.write(f"[default failed: {e}] ")
 
     # OptuML quick
     try:
-        quick_cv, quick_test, quick_time, _ = score_optuml(algo_name, X_train, y_train, X_test, y_test, scoring, CV_FOLDS, QUICK_TRIALS)
+        quick_cv, _, quick_test, quick_time, _ = score_optuml(
+            algo_name, X_train, y_train, X_test, y_test, scoring, CV_FOLDS, QUICK_TRIALS, groups)
     except Exception as e:
         quick_cv, quick_test, quick_time = float("nan"), float("nan"), 0.0
         sys.stdout.write(f"[quick failed: {e}] ")
 
     # OptuML full
     trajectory = []
+    full_cv_std = float("nan")
     try:
-        full_cv, full_test, full_time, study = score_optuml(algo_name, X_train, y_train, X_test, y_test, scoring, CV_FOLDS, FULL_TRIALS)
+        full_cv, full_cv_std, full_test, full_time, study = score_optuml(
+            algo_name, X_train, y_train, X_test, y_test, scoring, CV_FOLDS, FULL_TRIALS, groups)
         trajectory = study_trajectory(study)
     except Exception as e:
         full_cv, full_test, full_time = float("nan"), float("nan"), 0.0
@@ -323,11 +448,14 @@ def run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring):
 
     return {
         "algorithm": algo_name,
+        "scoring": scoring,
+        "grouped": int(groups is not None),
         "def_cv": def_cv,
         "def_test": def_test,
         "quick_cv": quick_cv,
         "quick_test": quick_test,
         "full_cv": full_cv,
+        "full_cv_std": full_cv_std,
         "full_test": full_test,
         "full_n_trials": full_n_trials,
         "quick_trials": QUICK_TRIALS,
@@ -341,8 +469,9 @@ def run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring):
 # ---------------------------------------------------------------------------
 
 CSV_FIELDS = [
-    "dataset", "task", "algorithm", "def_cv", "def_test", "quick_cv", "quick_test",
-    "full_cv", "full_test", "full_n_trials", "quick_trials", "full_trials", "time_s",
+    "dataset", "task", "scoring", "grouped", "algorithm", "def_cv", "def_test",
+    "quick_cv", "quick_test", "full_cv", "full_cv_std", "full_test",
+    "full_n_trials", "quick_trials", "full_trials", "time_s",
 ]
 TRIAL_FIELDS = ["dataset", "task", "algorithm", "trial", "state", "value", "best_so_far", "elapsed_s"]
 
@@ -357,9 +486,10 @@ def save_csv(rows, path, fields=CSV_FIELDS):
     print(f"Saved: {path}")
 
 
-def _run_dataset(task, ds_name, X_train, y_train, X_test, y_test, scoring, algo_names, all_records, all_trials):
+def _run_dataset(task, ds_name, X_train, y_train, X_test, y_test, scoring, algo_names,
+                 all_records, all_trials, groups=None):
     for algo_name in algo_names:
-        record, trajectory = run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring)
+        record, trajectory = run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring, groups)
         tag = {"dataset": ds_name, "task": task, "algorithm": algo_name}
         all_records.append({**record, **tag})
         all_trials.extend({**row, **tag} for row in trajectory)
@@ -370,40 +500,41 @@ def _run_dataset(task, ds_name, X_train, y_train, X_test, y_test, scoring, algo_
 # ---------------------------------------------------------------------------
 
 
+def _run_task_benchmark(task, datasets, algo_names, all_records, all_trials):
+    header = f"{task.upper()} BENCHMARK"
+    print(("\n" if task == "regression" else "") + "=" * 115)
+    print(header)
+    print("=" * 115)
+
+    for ds_name, ds in datasets.items():
+        if ds.needs_rdkit and not RDKIT_AVAILABLE:
+            print(f"\n--- {ds_name}: skipped (RDKit not installed) ---")
+            continue
+        print(f"\n--- {ds_name} ---")
+        X, y, groups = _unpack(ds.load())
+        X_train, X_test, y_train, y_test, g_train = _split(X, y, groups, task)
+
+        shape = f"n={len(X)}, features={X.shape[1]}"
+        if task == "classification":
+            shape += f", classes={len(np.unique(y))}"
+        split_kind = "grouped (GroupShuffleSplit hold-out, group-aware CV)" if groups is not None else "random"
+        print(f"    {shape}, split: {split_kind}")
+        print(f"    Scoring: {ds.scoring}, CV folds: {CV_FOLDS}, timeout: {PER_ALGO_TIMEOUT}s per run\n")
+
+        _run_dataset(task, ds_name, X_train, y_train, X_test, y_test, ds.scoring,
+                     algo_names, all_records, all_trials, groups=g_train)
+
+
 def run_classification_benchmark(all_records, all_trials):
     """Run benchmark on classification datasets, appending records to all_records."""
-    print("=" * 115)
-    print("CLASSIFICATION BENCHMARK")
-    print("=" * 115)
-
-    for ds_name, loader in CLASSIFICATION_DATASETS.items():
-        X, y = loader(return_X_y=True)
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=RANDOM_STATE, stratify=y)
-        scoring = "accuracy"
-
-        print(f"\n--- {ds_name} (n={len(X)}, features={X.shape[1]}, classes={len(np.unique(y))}) ---")
-        print(f"    Scoring: {scoring}, CV folds: {CV_FOLDS}, timeout: {PER_ALGO_TIMEOUT}s per run\n")
-
-        _run_dataset("classification", ds_name, X_train, y_train, X_test, y_test, scoring,
-                     CLASSIFIER_NAMES, all_records, all_trials)
+    _run_task_benchmark("classification", CLASSIFICATION_DATASETS, CLASSIFIER_NAMES,
+                        all_records, all_trials)
 
 
 def run_regression_benchmark(all_records, all_trials):
     """Run benchmark on regression datasets, appending records to all_records."""
-    print("\n" + "=" * 115)
-    print("REGRESSION BENCHMARK")
-    print("=" * 115)
-
-    for ds_name, loader in REGRESSION_DATASETS.items():
-        X, y = loader(return_X_y=True)
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=RANDOM_STATE)
-        scoring = "r2"
-
-        print(f"\n--- {ds_name} (n={len(X)}, features={X.shape[1]}) ---")
-        print(f"    Scoring: {scoring}, CV folds: {CV_FOLDS}, timeout: {PER_ALGO_TIMEOUT}s per run\n")
-
-        _run_dataset("regression", ds_name, X_train, y_train, X_test, y_test, scoring,
-                     REGRESSOR_NAMES, all_records, all_trials)
+    _run_task_benchmark("regression", REGRESSION_DATASETS, REGRESSOR_NAMES,
+                        all_records, all_trials)
 
 
 def _parse_args():

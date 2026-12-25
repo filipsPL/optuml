@@ -28,8 +28,16 @@ python benchmark/benchmark-plot.py /tmp/bench/benchmark_results.csv
 ## Notes
 
 - The benchmarked algorithms are taken from `ClassifierOptimizer` / `RegressorOptimizer` `_get_supported_algorithms()`, so optional packages that are installed are included automatically.
-- Datasets: Iris, Wine, Breast Cancer, a synthetic 3-class problem (`make_classification` with label noise; the real ones are near-saturated, which hides tuning gains), Diabetes and Friedman #1.
-- The default-hyperparameter baseline is scaled exactly like OptuML (StandardScaler pipeline for scale-sensitive algorithms, target standardization for some regressors) and uses the same shuffled, seeded CV splitter, so the comparison measures hyperparameter tuning only.
+- Datasets: Iris, Wine, Breast Cancer, a synthetic 3-class problem (`make_classification` with label noise; the real ones are near-saturated, which hides tuning gains), Tox21 NR-AhR, Diabetes, Friedman #1 and Tox24 TTR.
+- The two toxicology datasets come from `examples/tox/` as SMILES plus an activity value and need RDKit
+  (they are skipped with a message if it is not installed). They are featurized exactly as
+  `examples/tox/scaffold_cross_validation.ipynb` does — Morgan fingerprint (radius 2, 1024 bits, bits set in
+  at least 10 molecules) plus ten physicochemical descriptors — and are **grouped by Bemis–Murcko scaffold**:
+  the hold-out split is a `GroupShuffleSplit` and `groups=` is passed to `fit`, so a chemical series sits
+  entirely on one side of every fold boundary and the scores describe unseen chemistry rather than
+  recognised analogues. Tox21 NR-AhR is scored with `roc_auc` (imbalanced binary endpoint), Tox24 TTR with `r2`.
+- Each dataset carries its own metric (`scoring` column of the CSV). Both the default baseline and OptuML are
+  evaluated on the held-out set with that same scorer, not with `.score()`, which is always accuracy / R².
+- The default-hyperparameter baseline is scaled exactly like OptuML (StandardScaler pipeline for scale-sensitive algorithms, target standardization for some regressors) and uses the same shuffled, seeded CV splitter (group-aware where groups are given), so the comparison measures hyperparameter tuning only.
 - OptuML evaluates the defaults as its first trial, so CV gain cannot be negative by construction (unless that trial times out).
 - CV gain is optimistically biased (it is the best of many trials on the same folds); the held-out test gain is the honest number.
-- The results in `benchmark/results/` predate these changes (defaults as trial 0, scaling of LDA/QDA/GaussianNB, target standardization for more regressors, searched MLP `early_stopping`) until the benchmark is re-run.

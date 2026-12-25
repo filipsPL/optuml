@@ -67,6 +67,8 @@ def load_records(csv_path):
     with open(csv_path, newline="") as fh:
         for row in csv.DictReader(fh):
             rec = {"dataset": row["dataset"], "task": row["task"], "algorithm": row["algorithm"]}
+            rec["scoring"] = row.get("scoring") or ""
+            rec["grouped"] = row.get("grouped") in ("1", "True", "true")
             for k in ("def_cv", "def_test", "quick_cv", "quick_test", "full_cv", "full_test", "time_s", "full_n_trials"):
                 rec[k] = _f(row.get(k))
             q, fl = _f(row.get("quick_trials")), _f(row.get("full_trials"))
@@ -104,7 +106,26 @@ def group_by_dataset(records):
     return groups
 
 
-def metric_label(task):
+_METRIC_NAMES = {
+    "accuracy": "accuracy",
+    "balanced_accuracy": "balanced accuracy",
+    "roc_auc": "ROC AUC",
+    "f1": "F1",
+    "r2": "R²",
+    "neg_mean_squared_error": "−MSE",
+    "neg_mean_absolute_error": "−MAE",
+}
+
+
+def metric_label(task, recs=None):
+    """Metric name for axis labels. Taken from the records' ``scoring`` column when
+    present (datasets may use different metrics), else the per-task default."""
+    scorings = {r.get("scoring") for r in recs or [] if r.get("scoring")}
+    if len(scorings) == 1:
+        scoring = scorings.pop()
+        return _METRIC_NAMES.get(scoring, scoring)
+    if scorings:
+        return "score"
     return "accuracy" if task == "classification" else "R²"
 
 
@@ -214,7 +235,7 @@ def plot_dataset(ds_name, task, records, out_dir, plt):
     ax_abs.set_xlim(lo, hi)
     ax_abs.set_yticks(y, names)
     ax_abs.set_ylim(-0.7, n - 0.3)
-    ax_abs.set_xlabel(f"Held-out test {metric_label(task)}  (higher is better)")
+    ax_abs.set_xlabel(f"Held-out test {metric_label(task, recs)}  (higher is better)")
     ax_abs.set_title("Absolute score", loc="left")
     _grid(ax_abs)
 
@@ -237,7 +258,7 @@ def plot_dataset(ds_name, task, records, out_dir, plt):
                                  fontsize=6.5, color=INK_2)
     ax_gain.axvline(0, color=INK_2, linewidth=0.9)
     ax_gain.set_xlim(-lim, lim)
-    ax_gain.set_xlabel(f"Optimized − default ({metric_label(task)})   ← worse | better →")
+    ax_gain.set_xlabel(f"Optimized − default ({metric_label(task, recs)})   ← worse | better →")
     ax_gain.set_title("Gain from optimization", loc="left")
     ax_gain.tick_params(axis="y", length=0)
     _grid(ax_gain)
@@ -334,7 +355,7 @@ def plot_convergence(ds_name, task, records, trials, out_dir, plt):
     for ax in axes[-1]:
         ax.set_xlabel("trial", fontsize=7)
     for ax in axes[:, 0]:
-        ax.set_ylabel(f"Δ CV {metric_label(task)}", fontsize=7)
+        ax.set_ylabel(f"Δ CV {metric_label(task, records)}", fontsize=7)
     fig.suptitle(
         f"{ds_name} — best-so-far CV score minus default CV score  "
         f"(dashed = default, grey dots = individual trials, vertical line = {quick_n} trials)",
@@ -360,12 +381,12 @@ def plot_convergence_summary(groups, trials, out_dir, plt):
                 continue
             curves.append(_gain_curve(r, tr, full_n)[1])
         if curves:
-            panels.append((ds_name, task, quick_n, full_n, np.vstack(curves)))
+            panels.append((ds_name, task, quick_n, full_n, np.vstack(curves), metric_label(task, records)))
     if not panels:
         return
 
     fig, axes = plt.subplots(1, len(panels), figsize=(2.9 * len(panels), 2.8), squeeze=False)
-    for ax, (ds_name, task, quick_n, full_n, C) in zip(axes[0], panels):
+    for ax, (ds_name, task, quick_n, full_n, C, metric) in zip(axes[0], panels):
         x = np.arange(1, full_n + 1)
         with np.errstate(all="ignore"), _quiet_nan():
             med = np.nanmedian(C, axis=0)
@@ -383,7 +404,7 @@ def plot_convergence_summary(groups, trials, out_dir, plt):
                         arrowprops=dict(arrowstyle="-", color=INK_2, linewidth=0.7))
         ax.set_title(f"{ds_name}", loc="left")
         ax.set_xlabel("trial")
-        ax.set_ylabel(f"Δ CV {metric_label(task)} vs default")
+        ax.set_ylabel(f"Δ CV {metric} vs default")
         ax.set_xlim(1, full_n)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         _grid(ax, "y")
@@ -459,7 +480,7 @@ def plot_gain_heatmap(groups, out_dir, plt):
         ax.set_yticks(np.arange(-0.5, len(algos)), minor=True)
         ax.grid(which="minor", color=SURFACE, linewidth=2)
         ax.tick_params(which="minor", length=0)
-        ax.set_title(f"{task.capitalize()} — Δ test {metric_label(task)}", loc="left")
+        ax.set_title(f"{task.capitalize()} — Δ test score", loc="left")
         cb = fig.colorbar(im, ax=ax, fraction=0.05, pad=0.02, extend="both")
         cb.outline.set_visible(False)
         cb.ax.tick_params(labelsize=7)
@@ -548,8 +569,11 @@ def save_markdown(records, trials, out_dir):
     for (ds_name, task), recs in groups.items():
         recs = sorted(recs, key=lambda r: -np.nan_to_num(r["full_test"], nan=-np.inf))
         lines += [
-            f"## {ds_name} ({task.capitalize()}) — {metric_label(task)}",
+            f"## {ds_name} ({task.capitalize()}) — {metric_label(task, recs)}",
             "",
+            *(["Grouped: whole groups (Bemis-Murcko scaffolds) are kept inside one fold and "
+               "held out of the test set, so the scores describe unseen chemistry.", ""]
+              if any(r.get("grouped") for r in recs) else []),
             f"![{ds_name}](benchmark_{slug(ds_name)}.png)",
             "",
             "| Algorithm | Default CV | Default Test | Quick Test | Full CV | Full Test | ΔCV | ΔTest | 90% @ | Time (s) |",

@@ -85,6 +85,7 @@ except ImportError:
     pass
 
 from optuml import Optimizer
+from optuml.chemometrics import PLSDA, TanimotoKernelRidge, TanimotoSVC, TanimotoSVR
 from optuml.optuml import (
     ClassifierOptimizer,
     RegressorOptimizer,
@@ -120,6 +121,7 @@ RANDOM_STATE = 42
 CV_FOLDS = 5
 QUICK_TRIALS = 20
 FULL_TRIALS = 50
+SAMPLER = "tpe"
 PER_ALGO_TIMEOUT = 60  # seconds per optimization run
 
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "results")
@@ -242,6 +244,10 @@ REGRESSOR_NAMES = list(RegressorOptimizer._get_supported_algorithms())
 # library defaults plus the same fixed, non-tuned settings OptuML uses (iteration
 # caps, verbosity off, EBM's _EBM_FIXED, ...), so only the tuned values differ.
 DEFAULT_FACTORIES = {
+    "PLSDA": lambda rs: PLSDA(),
+    "TanimotoSVC": lambda rs: TanimotoSVC(random_state=rs),
+    "TanimotoSVR": lambda rs: TanimotoSVR(),
+    "TanimotoKernelRidge": lambda rs: TanimotoKernelRidge(),
     # --- classifiers ---
     "SVC": lambda rs: SVC(),
     "KNeighborsClassifier": lambda rs: KNeighborsClassifier(),
@@ -370,6 +376,7 @@ def score_optuml(algorithm, X_train, y_train, X_test, y_test, scoring, cv, n_tri
         cv=cv,
         scoring=scoring,
         random_state=RANDOM_STATE,
+        sampler=SAMPLER,
         timeout=PER_ALGO_TIMEOUT,
         cv_timeout=30,
     )
@@ -415,31 +422,38 @@ def run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring, groups=
     sys.stdout.write(f"  {algo_name}... ")
     sys.stdout.flush()
 
+    errors = {}
     # Default
+    started = time.monotonic()
     try:
         def_cv, def_test, def_time = score_default(
             algo_name, X_train, y_train, X_test, y_test, scoring, task, groups)
     except Exception as e:
-        def_cv, def_test, def_time = float("nan"), float("nan"), 0.0
+        def_cv, def_test, def_time = float("nan"), float("nan"), time.monotonic() - started
+        errors["default_error"] = f"{type(e).__name__}: {e}"
         sys.stdout.write(f"[default failed: {e}] ")
 
     # OptuML quick
+    started = time.monotonic()
     try:
         quick_cv, _, quick_test, quick_time, _ = score_optuml(
             algo_name, X_train, y_train, X_test, y_test, scoring, CV_FOLDS, QUICK_TRIALS, groups)
     except Exception as e:
-        quick_cv, quick_test, quick_time = float("nan"), float("nan"), 0.0
+        quick_cv, quick_test, quick_time = float("nan"), float("nan"), time.monotonic() - started
+        errors["quick_error"] = f"{type(e).__name__}: {e}"
         sys.stdout.write(f"[quick failed: {e}] ")
 
     # OptuML full
     trajectory = []
     full_cv_std = float("nan")
+    started = time.monotonic()
     try:
         full_cv, full_cv_std, full_test, full_time, study = score_optuml(
             algo_name, X_train, y_train, X_test, y_test, scoring, CV_FOLDS, FULL_TRIALS, groups)
         trajectory = study_trajectory(study)
     except Exception as e:
-        full_cv, full_test, full_time = float("nan"), float("nan"), 0.0
+        full_cv, full_test, full_time = float("nan"), float("nan"), time.monotonic() - started
+        errors["full_error"] = f"{type(e).__name__}: {e}"
         sys.stdout.write(f"[full failed: {e}] ")
     full_n_trials = sum(1 for r in trajectory if r["state"] == "COMPLETE")
 
@@ -461,6 +475,14 @@ def run_algo(algo_name, task, X_train, y_train, X_test, y_test, scoring, groups=
         "quick_trials": QUICK_TRIALS,
         "full_trials": FULL_TRIALS,
         "time_s": total_time,
+        "sampler": SAMPLER,
+        "timeout_s": PER_ALGO_TIMEOUT,
+        "seed": RANDOM_STATE,
+        "cv_folds": CV_FOLDS,
+        "default_s": def_time,
+        "quick_s": quick_time,
+        "full_s": full_time,
+        **errors,
     }, trajectory
 
 
@@ -472,18 +494,34 @@ CSV_FIELDS = [
     "dataset", "task", "scoring", "grouped", "algorithm", "def_cv", "def_test",
     "quick_cv", "quick_test", "full_cv", "full_cv_std", "full_test",
     "full_n_trials", "quick_trials", "full_trials", "time_s",
+    "sampler", "timeout_s", "seed", "cv_folds", "default_s", "quick_s", "full_s",
+    "default_error", "quick_error", "full_error",
 ]
 TRIAL_FIELDS = ["dataset", "task", "algorithm", "trial", "state", "value", "best_so_far", "elapsed_s"]
 
 
-def save_csv(rows, path, fields=CSV_FIELDS):
-    """Write benchmark rows to a CSV file."""
+def save_csv(rows, path, fields=CSV_FIELDS, quiet=False):
+    """Write benchmark rows to a CSV file, atomically (tmp file + rename)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-    print(f"Saved: {path}")
+    os.replace(tmp, path)
+    if not quiet:
+        print(f"Saved: {path}")
+
+
+def checkpoint(all_records, all_trials, quiet=True):
+    """Persist results so far.
+
+    Called after every algorithm: a full run is many hours and a single wedged
+    algorithm used to lose every result, because the CSVs were written only
+    after the last dataset.
+    """
+    save_csv(all_records, os.path.join(OUTPUT_DIR, "benchmark_results.csv"), quiet=quiet)
+    save_csv(all_trials, os.path.join(OUTPUT_DIR, "benchmark_trials.csv"), TRIAL_FIELDS, quiet=quiet)
 
 
 def _run_dataset(task, ds_name, X_train, y_train, X_test, y_test, scoring, algo_names,
@@ -493,6 +531,7 @@ def _run_dataset(task, ds_name, X_train, y_train, X_test, y_test, scoring, algo_
         tag = {"dataset": ds_name, "task": task, "algorithm": algo_name}
         all_records.append({**record, **tag})
         all_trials.extend({**row, **tag} for row in trajectory)
+        checkpoint(all_records, all_trials)
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +578,9 @@ def run_regression_benchmark(all_records, all_trials):
 
 def _parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sampler", choices=("tpe", "random"), default=SAMPLER)
+    ap.add_argument("--timeout", type=float, default=PER_ALGO_TIMEOUT,
+                    help="Soft time limit in seconds per optimization run")
     ap.add_argument("--datasets", nargs="+", help="subset of dataset names (default: all)")
     ap.add_argument("--algorithms", nargs="+", help="subset of algorithm names (default: all supported)")
     ap.add_argument("--quick-trials", type=int, default=QUICK_TRIALS)
@@ -549,7 +591,10 @@ def _parse_args():
 
 def _apply_args(args):
     global QUICK_TRIALS, FULL_TRIALS, OUTPUT_DIR, CLASSIFIER_NAMES, REGRESSOR_NAMES
-    global CLASSIFICATION_DATASETS, REGRESSION_DATASETS
+    global CLASSIFICATION_DATASETS, REGRESSION_DATASETS, SAMPLER, PER_ALGO_TIMEOUT
+    if min(args.timeout, args.quick_trials, args.full_trials) <= 0:
+        sys.exit("Timeout and trial counts must be positive")
+    SAMPLER, PER_ALGO_TIMEOUT = args.sampler, args.timeout
     QUICK_TRIALS, FULL_TRIALS, OUTPUT_DIR = args.quick_trials, args.full_trials, args.output_dir
     if args.datasets:
         known = set(CLASSIFICATION_DATASETS) | set(REGRESSION_DATASETS)
@@ -574,7 +619,6 @@ if __name__ == "__main__":
 
     print()
     csv_path = os.path.join(OUTPUT_DIR, "benchmark_results.csv")
-    save_csv(all_records, csv_path)
-    save_csv(all_trials, os.path.join(OUTPUT_DIR, "benchmark_trials.csv"), TRIAL_FIELDS)
+    checkpoint(all_records, all_trials, quiet=False)
     print("\nTo generate plots and markdown run:")
     print(f"  python benchmark/benchmark-plot.py {csv_path}")

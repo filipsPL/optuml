@@ -41,3 +41,24 @@ python benchmark/benchmark-plot.py /tmp/bench/benchmark_results.csv
 - The default-hyperparameter baseline is scaled exactly like OptuML (StandardScaler pipeline for scale-sensitive algorithms, target standardization for some regressors) and uses the same shuffled, seeded CV splitter (group-aware where groups are given), so the comparison measures hyperparameter tuning only.
 - OptuML evaluates the defaults as its first trial, so CV gain cannot be negative by construction (unless that trial times out).
 - CV gain is optimistically biased (it is the best of many trials on the same folds); the held-out test gain is the honest number.
+
+## Comparing sampling strategies
+
+Use separate output directories and the same trial caps, dataset and time limit.
+
+```bash
+for sampler in tpe random; do
+    python benchmark/benchmark.py --datasets Iris Diabetes \
+        --algorithms PLSDA TanimotoSVC TanimotoSVR TanimotoKernelRidge \
+        --sampler "$sampler" --timeout 60 --quick-trials 20 --full-trials 50 \
+        --output-dir "/tmp/optuml-$sampler"
+done
+```
+
+Both searches start with the default configuration. For trial comparisons, allow
+enough time and check `full_n_trials`. For time comparisons, raise the trial caps
+so that the time limit usually binds. The timeout is soft and a running trial may
+finish after the limit. The CSV includes sampler, seed, fold count, time limit,
+phase durations and failure messages. Historical CSV files predate those columns.
+The archived reports describe the earlier candidate set and have been regenerated
+without rerunning model fits.

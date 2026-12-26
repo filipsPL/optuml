@@ -195,6 +195,13 @@ def _sym_limit(values, cap):
 # ---------------------------------------------------------------------------
 
 
+def gain_counts(gains):
+    """Treat unavailable pairs separately from genuine ties."""
+    valid = gains[np.isfinite(gains)]
+    return (int((valid > 1e-9).sum()), int((valid < -1e-9).sum()),
+            int((np.abs(valid) <= 1e-9).sum()), len(gains) - len(valid))
+
+
 def plot_dataset(ds_name, task, records, out_dir, plt):
     quick_n, full_n = budgets(records)
     recs = sorted(records, key=lambda r: (-np.nan_to_num(r["full_test"], nan=-np.inf), r["algorithm"]))
@@ -263,11 +270,10 @@ def plot_dataset(ds_name, task, records, out_dir, plt):
     ax_gain.tick_params(axis="y", length=0)
     _grid(ax_gain)
 
-    improved = int(np.nansum(gte > 1e-9))
-    worse = int(np.nansum(gte < -1e-9))
+    improved, worse, tied, missing = gain_counts(gte)
     fig.suptitle(
         f"{ds_name} ({task}) — test gain: median {np.nanmedian(gte):+.3f}, "
-        f"{improved} improved / {worse} worse / {n - improved - worse} unchanged",
+        f"{improved} improved / {worse} worse / {tied} unchanged / {missing} missing",
         x=0.01, ha="left", fontsize=10.5, color=INK,
     )
     handles = ax_abs.get_legend_handles_labels()[0] + ax_gain.get_legend_handles_labels()[0]
@@ -548,19 +554,21 @@ def save_markdown(records, trials, out_dir):
         "- `CV` = mean inner cross-validation score on the training set (for OptuML this is the best trial, "
         "so it is optimistically biased); `Test` = score on the held-out test set.",
         "- `ΔCV` / `ΔTest` = full-budget OptuML minus default (positive = optimization helped).",
+        "- Missing means at least one test score is unavailable. Median gains use complete pairs only.",
         "- `90% @` = trial at which the best-so-far CV score first reached 90% of its final gain.",
         "",
         "## Summary",
         "",
-        "| Dataset | Task | Algorithms | Improved (test) | Worse (test) | Median ΔTest | Best default (test) | Best OptuML (test) |",
-        "|---------|------|:----------:|:---------------:|:------------:|:------------:|:-------------------:|:------------------:|",
+        "| Dataset | Task | Algorithms | Improved (test) | Worse (test) | Unchanged | Missing | Median ΔTest | Best default (test) | Best OptuML (test) |",
+        "|---------|------|:----------:|:---------------:|:------------:|:---------:|:-------:|:------------:|:-------------------:|:------------------:|",
     ]
     for (ds_name, task), recs in groups.items():
         g = np.array([r["gain_test"] for r in recs])
+        improved, worse, tied, missing = gain_counts(g)
         bd = max(recs, key=lambda r: np.nan_to_num(r["def_test"], nan=-np.inf))
         bf = max(recs, key=lambda r: np.nan_to_num(r["full_test"], nan=-np.inf))
         lines.append(
-            f"| {ds_name} | {task} | {len(recs)} | {int(np.nansum(g > 1e-9))} | {int(np.nansum(g < -1e-9))} "
+            f"| {ds_name} | {task} | {len(recs)} | {improved} | {worse} | {tied} | {missing} "
             f"| {fmt(np.nanmedian(g), True)} | {fmt(bd['def_test'])} ({bd['algorithm']}) "
             f"| {fmt(bf['full_test'])} ({bf['algorithm']}) |"
         )

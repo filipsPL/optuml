@@ -168,6 +168,8 @@ print(f"R² Score: {r2:.3f}")
 | `SVC`                            | Support Vector Classifier       | Non-linear kernels, probability estimates |
 | `LogisticRegression`             | Logistic Regression             | L1/L2/Elastic-Net regularization          |
 | `RidgeClassifier`                | Ridge Classifier                | L2 regularization, fast linear model      |
+| `PLSDA`                         | PLS discriminant analysis       | Class indicator regression, latent components |
+| `TanimotoSVC`                   | Tanimoto kernel SVM             | Fingerprint classification                |
 | `KNeighborsClassifier`           | k-Nearest Neighbors             | Distance weighting, various metrics       |
 | `RandomForestClassifier`         | Random Forest                   | Feature importance, OOB score             |
 | `ExtraTreesClassifier`           | Extremely Randomized Trees      | Faster than RF, reduced variance          |
@@ -196,6 +198,8 @@ print(f"R² Score: {r2:.3f}")
 
 | Algorithm                       | Description                 | Key Features                             |
 | ------------------------------- | --------------------------- | ---------------------------------------- |
+| `TanimotoSVR`                   | Tanimoto kernel SVR         | Fingerprint regression                   |
+| `TanimotoKernelRidge`           | Tanimoto kernel ridge       | Fingerprint regression                   |
 | `SVR`                           | Support Vector Regression   | Epsilon-insensitive loss                 |
 | `LinearRegression`              | Linear Regression           | Simple, interpretable                    |
 | `Ridge`                         | Ridge Regression            | L2 regularization, stable on collinear   |
@@ -378,7 +382,37 @@ optimizer.fit(X, y)
 print(f"Optimistic best_score_: {optimizer.best_score_:.3f}")  # typically higher
 ```
 
-It does not require `fit()` to have been called (it refits internally). Reproducible folds come from `random_state`; cross-validation always uses a shuffled, seeded `StratifiedKFold`/`KFold`, and you may also pass a splitter object as `cv`.
+You can call `nested_score()` before fitting. For repeated evaluation, pass an integer
+`outer_cv` and a positive `n_repeats`. Scores are returned in repeat order.
+Use an integer or a reusable splitter for the inner CV because each outer training set has different row indices.
+
+```python
+scores = optimizer.nested_score(X, y, outer_cv=5, n_repeats=3)
+print(scores.reshape(3, 5).mean(axis=1))  # one mean per repeat
+```
+
+Set `random_state` for reproducible integer folds and sampler suggestions. A custom
+splitter controls its own randomness. Its folds are fixed across trials within a fit.
+For a custom repeated outer splitter, leave `n_repeats=1`. Repeated grouped regression
+requires a version of sklearn that supports shuffled `GroupKFold`.
+
+### Molecular fingerprints and PLS-DA
+
+```python
+# X_bits contains one binary fingerprint per molecule.
+model = Optimizer("TanimotoSVC", scoring="roc_auc", cv=3, random_state=42)
+scores = model.nested_score(X_bits, y, outer_cv=5, groups=scaffold_ids)
+```
+
+`TanimotoSVC`, `TanimotoSVR` and `TanimotoKernelRidge` use the dot product divided
+by the sum of squared norms minus the dot product. For binary fingerprints this is
+intersection over union. Two empty fingerprints have similarity one. Use the default
+`scale="auto"` to preserve the input bits. For mixed continuous descriptors the
+similarity depends on feature units. Each training kernel requires quadratic memory.
+
+`PLSDA` fits PLS regression to one indicator column per class and predicts the class
+with the largest score. Its decision scores are uncalibrated. Use a metric such as
+accuracy or binary ROC AUC that accepts labels or decision scores.
 
 ### Grouped Data
 
@@ -503,14 +537,23 @@ print(rf_optimizer.best_params_)
 
 All algorithms and the dummy baseline are scored on **the same CV folds**: with an int `cv`, one shuffled splitter is built per `fit()` (seeded by `random_state`, or a seed drawn once when it is `None`) and shared by every run; it is exposed as `bench.cv_`.
 
-> **The ranking is exploratory.** Each algorithm's `best_score` is the best of its trials on the same folds it is reported on, so it is optimistically biased, and not uniformly: algorithms with larger search spaces gain more than parameter-free ones (e.g. `LinearRegression`, 1 trial). To compare finalists without bias, use [`nested_score()`](#unbiased-evaluation-nested-cross-validation):
->
-> ```python
-> ranking = bench.summary()
-> ranking = ranking[~ranking["is_dummy"] & ranking["error"].isna()]   # skip baseline and failures
-> for name in ranking["algorithm"][:3]:                  # top-3 finalists
->     print(name, bench.optimizers_[name].nested_score(X_train, y_train).mean())
-> ```
+**The ranking is exploratory.** To assess the entire selection procedure, prespecify
+the candidates and run the benchmark inside each outer training fold. The winner
+from that fold alone predicts its holdout. The dummy baseline never competes.
+With five outer folds and two repeats, this runs ten complete benchmarks.
+
+```python
+bench = AlgorithmBenchmark(
+    task="classification", algorithms=["SVC", "GaussianNB", "PLSDA"],
+    n_trials=20, cv=3, random_state=42, sampler="tpe",
+)
+scores = bench.nested_score(X_train, y_train, outer_cv=5, n_repeats=2)
+print(scores.mean(), scores.std())
+```
+
+Pass `groups` to preserve groups throughout inner and outer evaluation.
+The scores share training data, so their spread is descriptive. Use `bench.fit()`
+separately to select and fit a final model on all training data.
 
 To benchmark a specific subset of algorithms:
 
@@ -540,6 +583,7 @@ bench = AlgorithmBenchmark(
 | ------------------------- | -------------- | ------------ | --------------------------------------------------- |
 | `task`                    | str            | required     | `"classification"` or `"regression"`                |
 | `algorithms`              | list or `"all"`| `"all"`      | Algorithms to benchmark                             |
+| `sampler`                 | str            | "tpe"      | Grouped multivariate TPE or "random" for random search |
 | `n_trials`                | int            | 50           | Optuna trials per algorithm                         |
 | `timeout`                 | float/None     | None         | Per-algorithm study timeout (seconds)               |
 | `cv`                      | int/splitter   | 5            | CV folds, shared by all algorithms (see `cv_`)      |
@@ -608,6 +652,7 @@ Specialized optimizer for regression algorithms with appropriate default scoring
 | Parameter                 | Type       | Default    | Description                                |
 | ------------------------- | ---------- | ---------- | ------------------------------------------ |
 | `algorithm`               | str            | required   | ML algorithm to optimize                          |
+| `sampler`                 | str            | "tpe"      | Grouped multivariate TPE or "random" for random search |
 | `n_trials`                | int            | 100        | Number of optimization trials (trial 0 = library defaults) |
 | `cv`                      | int or splitter| 5          | CV folds (shuffled, seeded) or a splitter object  |
 | `scoring`                 | str/None       | Auto*      | Scoring metric for CV                             |
@@ -632,7 +677,7 @@ Specialized optimizer for regression algorithms with appropriate default scoring
 | `fit(X, y, groups=None)` | Optimize hyperparameters and train | All              |
 | `predict(X)`           | Make predictions                   | All              |
 | `score(X, y)`          | Evaluate model (accuracy / R²)†    | All              |
-| `nested_score(X, y, groups=None)` | Unbiased estimate via nested CV    | All              |
+| `nested_score(X, y, outer_cv=5, groups=None, n_repeats=1)` | Unbiased estimate via nested CV    | All              |
 | `predict_proba(X)`     | Predict class probabilities        | Classifiers      |
 | `decision_function(X)` | Get decision values                | Some classifiers |
 | `get_params()`         | Get optimizer parameters           | All              |

@@ -1150,6 +1150,49 @@ def test_rough_set_backoff_inconsistency_and_labels():
     assert all(r["certain"] for r in strict.rules_)
 
 
+def test_rough_set_caps_candidates_on_wide_data():
+    """The greedy reduct scan is O(n_features^2); wide data must stay tractable.
+
+    Regression test: on a 914-column fingerprint matrix the uncapped search ran
+    for 19 h without finishing a single benchmark cell.
+    """
+    import time
+    from optuml.optuml import RoughSetClassifier
+    rng = np.random.RandomState(0)
+    X = rng.rand(400, 300)
+    y = rng.randint(0, 2, 400)
+
+    started = time.monotonic()
+    m = RoughSetClassifier(max_reduct_features=16).fit(X, y)
+    assert time.monotonic() - started < 30
+    assert m.n_candidates_ == 16
+    assert len(m.reduct_) <= 16
+    assert m.predict(X[:20]).shape == (20,)
+
+    # narrow data is untouched by the cap, and the cap can be switched off
+    narrow = RoughSetClassifier(max_reduct_features=16).fit(X[:, :5], y)
+    assert narrow.n_candidates_ == 5
+    assert RoughSetClassifier(max_reduct_features=None).fit(X[:, :5], y).n_candidates_ == 5
+    with pytest.raises(ValueError, match="max_reduct_features"):
+        RoughSetClassifier(max_reduct_features=0).fit(X[:, :5], y)
+
+
+def test_rough_set_crosses_the_dependency_plateau():
+    """Greedy must keep going while gamma is flat: one attribute purifies nothing.
+
+    Guards against a 'stop when no attribute improves gamma' shortcut, which
+    leaves the reduct empty so the model only ever predicts the class prior.
+    """
+    from optuml.optuml import RoughSetClassifier
+    rng = np.random.RandomState(0)
+    X = rng.normal(size=(400, 40))
+    y = (rng.rand(400) < 0.3).astype(int)
+    m = RoughSetClassifier().fit(X, y)
+    assert m.dependency_full_ > 0.9  # rows are near-unique, so a reduct exists
+    assert len(m.reduct_) > 0, "greedy stopped on the initial plateau"
+    assert m.dependency_ > 0.9
+
+
 def test_rough_set_via_optimizer(classification_data_binary):
     X_train, X_test, y_train, y_test = classification_data_binary
     opt = Optimizer(algorithm="RoughSetClassifier", n_trials=5, random_state=0).fit(X_train, y_train)

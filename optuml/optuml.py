@@ -12,6 +12,8 @@ from collections import Counter
 from typing import Optional, Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
+from .chemometrics import PLSDA, TanimotoKernelRidge, TanimotoSVC, TanimotoSVR
+
 # Sklearn imports
 from sklearn.utils.validation import check_is_fitted, check_X_y, check_array
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
@@ -344,6 +346,10 @@ class RoughSetClassifier(ClassifierMixin, BaseEstimator):
        class is pure, i.e. lies in the lower approximation of its decision
        class), until ``gamma(B) >= (1 - reduct_epsilon) * gamma(all)``.
        ``reduct_epsilon > 0`` gives an *approximate reduct* (more robust to noise).
+       The greedy scan costs O(n_features^2) indiscernibility computations, so on
+       wide data (fingerprints, spectra) the candidate pool is first cut to the
+       ``max_reduct_features`` best attributes by single-attribute dependency;
+       without that cap a ~1000-column binary matrix does not finish.
     3. **Rules** - each indiscernibility class over the reduct is a rule
        ``IF a1 in bin AND ... THEN decision``. Pure classes give *certain* rules
        (lower approximation); mixed classes give *possible* rules (boundary
@@ -362,6 +368,9 @@ class RoughSetClassifier(ClassifierMixin, BaseEstimator):
         Dependency degree of the reduct on the training data.
     dependency_full_ : float
         Dependency degree of all attributes (consistency of the discretised data).
+    n_candidates_ : int
+        Number of attributes the greedy search could choose from, i.e.
+        ``min(n_features, max_reduct_features)``.
     rules_ : list of dict
         Certain and possible rules over the full reduct, see :meth:`describe_rules`.
 
@@ -372,12 +381,13 @@ class RoughSetClassifier(ClassifierMixin, BaseEstimator):
     """
 
     def __init__(self, n_bins=5, strategy="quantile", reduct_epsilon=0.0,
-                 min_support=1, use_possible_rules=True):
+                 min_support=1, use_possible_rules=True, max_reduct_features=32):
         self.n_bins = n_bins
         self.strategy = strategy
         self.reduct_epsilon = reduct_epsilon
         self.min_support = min_support
         self.use_possible_rules = use_possible_rules
+        self.max_reduct_features = max_reduct_features
 
     # -- helpers -----------------------------------------------------------
     def _make_discretizer(self):
@@ -405,20 +415,43 @@ class RoughSetClassifier(ClassifierMixin, BaseEstimator):
         pure = n_dec[groups] == 1
         return float(pure.mean())
 
+    def _candidate_attrs(self, Xd, y):
+        """Attributes the greedy search may choose from, best single ones first.
+
+        On wide data the full greedy search is O(n_features^2) calls to
+        :meth:`_groups`, each a lexsort over the selected columns, so it becomes
+        intractable long before it becomes useless (fingerprint matrices with
+        ~1e3 near-unique binary columns drove gamma(all) to ~1, which makes the
+        loop add hundreds of attributes). ``max_reduct_features`` caps the pool
+        at the best attributes by single-attribute dependency, which bounds the
+        search at O(max_reduct_features^2) and keeps the rules readable.
+        """
+        all_attrs = list(range(Xd.shape[1]))
+        cap = self.max_reduct_features
+        if cap is None or len(all_attrs) <= cap:
+            return all_attrs
+        scores = [self._dependency(self._groups(Xd, [a]), y) for a in all_attrs]
+        ranked = sorted(all_attrs, key=lambda a: -scores[a])
+        return sorted(ranked[:cap])
+
     def _quick_reduct(self, Xd, y):
-        n_features = Xd.shape[1]
-        all_attrs = list(range(n_features))
+        all_attrs = list(range(Xd.shape[1]))
         self.dependency_full_ = self._dependency(self._groups(Xd, all_attrs), y)
+        candidates = self._candidate_attrs(Xd, y)
+        self.n_candidates_ = len(candidates)
         target = (1.0 - self.reduct_epsilon) * self.dependency_full_
         reduct, gamma = [], self._dependency(self._groups(Xd, []), y)
-        while gamma < target - 1e-12 and len(reduct) < n_features:
+        while gamma < target - 1e-12 and len(reduct) < len(candidates):
             best_a, best_g = None, -1.0
-            for a in all_attrs:
+            for a in candidates:
                 if a in reduct:
                     continue
                 g = self._dependency(self._groups(Xd, reduct + [a]), y)
                 if g > best_g:
                     best_a, best_g = a, g
+            # No break on a plateau: gamma stays flat until enough attributes
+            # together make indiscernibility classes pure, so greedy must cross
+            # that flat region (one attribute alone purifies nothing).
             reduct.append(best_a)
             gamma = best_g
         return reduct, gamma
@@ -447,6 +480,8 @@ class RoughSetClassifier(ClassifierMixin, BaseEstimator):
             raise ValueError("n_bins must be >= 2")
         if not 0.0 <= self.reduct_epsilon < 1.0:
             raise ValueError("reduct_epsilon must be in [0, 1)")
+        if self.max_reduct_features is not None and self.max_reduct_features < 1:
+            raise ValueError("max_reduct_features must be >= 1 or None")
         self.classes_, y_idx = np.unique(y, return_inverse=True)
         self.n_features_in_ = X.shape[1]
 
@@ -659,7 +694,7 @@ _NAN_TOLERANT_ALGORITHMS = frozenset({
 # not depend on the units of y. This is independent of feature scaling.
 _TARGET_SCALE_ALGORITHMS = frozenset({
     "SVR", "MLPRegressor", "SGDRegressor", "LinearSVR", "Lasso", "ElasticNet",
-    "KernelRidge", "GaussianProcessRegressor", "XGBRegressor", "LGBMRegressor",
+    "TanimotoSVR", "TanimotoKernelRidge", "KernelRidge", "GaussianProcessRegressor", "XGBRegressor", "LGBMRegressor",
     "FIGSRegressor",
 })
 
@@ -684,6 +719,8 @@ _FIGS_DEFAULTS = dict(max_rules=12, min_impurity_decrease=0.0, max_trees_none=Tr
 # Library-default hyperparameters in search-space encoding (sentinels included). They are
 # evaluated as trial 0, so the search result cannot score below them on the same folds.
 _DEFAULT_PARAMS = {
+    "PLSDA": dict(n_components=2),
+    "TanimotoSVC": dict(C=1.0),
     "SVC": dict(C=1.0, kernel="rbf", gamma="scale"),
     "KNeighborsClassifier": dict(n_neighbors=5, weights="uniform", p=2),
     "RandomForestClassifier": dict(_FOREST_DEFAULTS, max_features="sqrt"),
@@ -711,6 +748,8 @@ _DEFAULT_PARAMS = {
     "ExplainableBoostingClassifier": dict(_EBM_DEFAULTS, learning_rate=0.015),
     "RuleFitClassifier": _RULEFIT_DEFAULTS,
     "FIGSClassifier": _FIGS_DEFAULTS,
+    "TanimotoSVR": dict(C=1.0, epsilon=0.1),
+    "TanimotoKernelRidge": dict(alpha=1.0),
     "SVR": dict(C=1.0, epsilon=0.1, kernel="rbf", gamma="scale"),
     "KNeighborsRegressor": dict(n_neighbors=5, weights="uniform", p=2),
     "RandomForestRegressor": dict(_FOREST_DEFAULTS, max_features=None),
@@ -805,39 +844,56 @@ def _group_splits(cv, X, y, groups, stratify, random_state):
     return splits
 
 
-def _nested_cv_score(estimator, X, y, scoring, outer_cv, random_state, stratify, groups=None):
-    """Unbiased generalization estimate via nested cross-validation.
+def _clear_fitted(estimator):
+    """Discard learned state, including any previous study, before a fresh fit."""
+    for name in list(vars(estimator)):
+        if name.endswith("_") and not name.startswith("__"):
+            delattr(estimator, name)
 
-    Clones ``estimator`` (an unfitted optimizer) and evaluates it with
-    ``cross_val_score``: each outer fold triggers a full, independent
-    hyperparameter search on the outer-training data and scores on the held-out
-    outer fold. The hyperparameters are therefore never selected on the data they
-    are scored on, so the result is not contaminated by the search (unlike
-    ``best_score_``). With ``groups``, both the outer folds and each inner search keep
-    groups intact. Returns the array of per-fold scores.
-    """
+
+def _nested_cv_score(estimator, X, y, scoring, outer_cv, random_state, stratify,
+                     groups=None, n_repeats=1):
+    """Evaluate the complete selection procedure on each outer holdout."""
+    from copy import copy
     from sklearn.base import clone
+    from sklearn.metrics import check_scoring
+    from sklearn.utils import _safe_indexing, check_random_state
 
+    if not isinstance(n_repeats, int) or n_repeats < 1:
+        raise ValueError("n_repeats must be a positive integer")
+    if n_repeats > 1 and not isinstance(outer_cv, int):
+        raise ValueError("Use integer outer_cv with n_repeats > 1 or pass a repeated splitter alone")
+    if not isinstance(estimator.cv, int) and not hasattr(estimator.cv, "split"):
+        raise ValueError("Nested evaluation requires an integer or splitter for inner cv")
     if groups is not None:
-        from sklearn.metrics import check_scoring
-        from sklearn.utils import _safe_indexing
-
         groups = _check_groups(groups, X)
-        scores = []
-        for train, test in _group_splits(outer_cv, X, y, groups, stratify, random_state):
-            est = clone(estimator).fit(
-                _safe_indexing(X, train), _safe_indexing(y, train), groups=groups[train]
-            )
+        if n_repeats > 1 and not stratify:
+            from sklearn.model_selection import GroupKFold
+            if "shuffle" not in inspect.signature(GroupKFold).parameters:
+                raise ValueError("Repeated grouped regression requires shuffle support in GroupKFold")
+    rng = check_random_state(random_state)
+    scores = []
+    for repeat in range(n_repeats):
+        seed = random_state if repeat == 0 else int(rng.randint(2**31 - 1))
+        if groups is not None:
+            splits = _group_splits(outer_cv, X, y, groups, stratify, seed)
+        elif isinstance(outer_cv, int):
+            splits = _make_splitter(outer_cv, stratify, seed).split(X, y)
+        elif hasattr(outer_cv, "split"):
+            splits = outer_cv.split(X, y)
+        else:
+            splits = _materialize_splits(outer_cv)
+        for train, test in splits:
+            # Benchmark.fit clears learned attributes and creates fresh optimizers.
+            benchmark = isinstance(estimator, AlgorithmBenchmark)
+            est = copy(estimator) if benchmark else clone(estimator)
+            est.fit(_safe_indexing(X, train), _safe_indexing(y, train),
+                    groups=None if groups is None else groups[train])
+            if benchmark:
+                est = est.optimizers_[est.best_algorithm_]
             scorer = check_scoring(est, scoring=scoring)
             scores.append(scorer(est, _safe_indexing(X, test), _safe_indexing(y, test)))
-        return np.array(scores)
-
-    if isinstance(outer_cv, int):
-        outer_cv = _make_splitter(outer_cv, stratify, random_state)
-
-    return cross_val_score(
-        clone(estimator), X, y, cv=outer_cv, scoring=scoring, n_jobs=1, error_score="raise"
-    )
+    return np.asarray(scores)
 
 
 class OptimizerBase(BaseEstimator):
@@ -858,6 +914,7 @@ class OptimizerBase(BaseEstimator):
         early_stopping_patience: Optional[int] = None,
         n_jobs: int = 1,
         scale: Union[bool, str] = "auto",
+        sampler: str = "tpe",
     ):
         """
         Initialize the optimizer.
@@ -885,7 +942,7 @@ class OptimizerBase(BaseEstimator):
             Number of cross-validation folds. An int builds a shuffled,
             ``random_state``-seeded StratifiedKFold (classification) or KFold
             (regression) so folds are reproducible and not biased by row order.
-            A splitter object is used as-is.
+            Custom splits are fixed for the duration of a fit.
         scoring : str or None, default=None
             Scoring method for cross-validation
         cv_timeout : float, default=120
@@ -924,12 +981,15 @@ class OptimizerBase(BaseEstimator):
         self.early_stopping_patience = early_stopping_patience
         self.n_jobs = n_jobs
         self.scale = scale
+        self.sampler = sampler
 
         # Validate parameters
         self._validate_params()
 
     def _validate_params(self):
         """Validate initialization parameters"""
+        if self.sampler not in ("tpe", "random"):
+            raise ValueError("sampler must be 'tpe' or 'random'")
         if self.n_trials <= 0:
             raise ValueError("n_trials must be positive")
         if isinstance(self.cv, int) and self.cv <= 1:
@@ -974,8 +1034,17 @@ class OptimizerBase(BaseEstimator):
             self._cv_seed_ = int(np.random.randint(0, 2**31 - 1))
         else:
             self._cv_seed_ = self.random_state
+        from sklearn.model_selection import KFold, StratifiedKFold
+
+        # Seeded sklearn K-folds already replay exactly and require no index cache.
+        # Custom subclasses may override split(), so match the exact classes here.
         if groups is None:
-            self._cv_splits_ = _materialize_splits(self.cv)
+            if type(self.cv) in (KFold, StratifiedKFold) and isinstance(self.cv.random_state, int):
+                self._cv_splits_ = None
+            elif hasattr(self.cv, "split"):
+                self._cv_splits_ = list(self.cv.split(X, y))
+            else:
+                self._cv_splits_ = _materialize_splits(self.cv)
         else:
             self._cv_splits_ = _group_splits(
                 self.cv, X, y, _check_groups(groups, X),
@@ -1081,7 +1150,7 @@ class OptimizerBase(BaseEstimator):
         scaler = StandardScaler(with_mean=not issparse(X))
         return Pipeline([("scaler", scaler), ("model", model)])
 
-    def nested_score(self, X, y, outer_cv=5, groups=None):
+    def nested_score(self, X, y, outer_cv=5, groups=None, n_repeats=1):
         """Unbiased generalization estimate via nested cross-validation.
 
         ``best_score_`` is the maximum inner-CV score over all trials and is
@@ -1097,7 +1166,7 @@ class OptimizerBase(BaseEstimator):
         split in the outer folds or in any inner search.
         """
         stratify = getattr(self, "_estimator_type", None) == "classifier"
-        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify, groups)
+        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify, groups, n_repeats)
 
     def _get_optuna_verbosity_level(self):
         """Resolve verbose setting to an Optuna logging level."""
@@ -1108,7 +1177,9 @@ class OptimizerBase(BaseEstimator):
         return optuna.logging.WARNING
 
     def _make_sampler(self):
-        """Multivariate, grouped TPE sampler (``group=True`` is experimental: warning silenced)."""
+        """Build an independent sampler for every fit."""
+        if self.sampler == "random":
+            return optuna.samplers.RandomSampler(seed=self.random_state)
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
             return optuna.samplers.TPESampler(seed=self.random_state, multivariate=True, group=True)
@@ -1295,11 +1366,14 @@ class OptimizerBase(BaseEstimator):
             "early_stopping_patience": self.early_stopping_patience,
             "n_jobs": self.n_jobs,
             "scale": self.scale,
+            "sampler": self.sampler,
         }
 
     def set_params(self, **params):
         """Set parameters for this estimator (sklearn compatibility)"""
         valid = self.get_params()
+        if params.get("algorithm", self.algorithm) != self.algorithm:
+            _clear_fitted(self)
         for key, value in params.items():
             if key in valid:
                 setattr(self, key, value)
@@ -1319,6 +1393,8 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
 
     _BASE_ALGORITHMS = (
         "SVC",
+        "PLSDA",
+        "TanimotoSVC",
         "KNeighborsClassifier",
         "RandomForestClassifier",
         "ExtraTreesClassifier",
@@ -1394,7 +1470,12 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         """Objective function for Optuna optimization"""
 
         # Model selection and hyperparameter suggestions
-        if self.algorithm == "SVC":
+        if self.algorithm == "PLSDA":
+            model = PLSDA(n_components=trial.suggest_int("n_components", 1, min(20, X.shape[1])))
+        elif self.algorithm == "TanimotoSVC":
+            model = TanimotoSVC(C=trial.suggest_float("C", 1e-2, 1e2, log=True),
+                                probability=self._needs_proba(), random_state=self.random_state)
+        elif self.algorithm == "SVC":
             C = trial.suggest_float("C", 1e-2, 1e2, log=True)
             kernel = trial.suggest_categorical("kernel", ["linear", "rbf", "poly", "sigmoid"])
             if kernel != "linear":
@@ -1749,6 +1830,7 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         selected on the same folds they are scored on). For an unbiased estimate, use
         ``nested_score(X, y)``.
         """
+        _clear_fitted(self)
         # Store feature names before check_X_y converts DataFrame to numpy
         self._store_feature_names(X)
 
@@ -1809,7 +1891,11 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         # so predictions are made on identically-scaled features).
         self._create_best_estimator()
         self.best_estimator_ = self._wrap_model(self.best_estimator_, X)
-        self._fit_best_estimator(X, y)
+        try:
+            self._fit_best_estimator(X, y)
+        except Exception:
+            del self.best_estimator_
+            raise
 
         # Set classes_ for classifiers
         self.classes_ = unique_labels(y)
@@ -1822,7 +1908,11 @@ class ClassifierOptimizer(ClassifierMixin, OptimizerBase):
         """Create the best estimator with optimal parameters"""
         params = self.best_params_.copy()
 
-        if self.algorithm == "SVC":
+        if self.algorithm == "PLSDA":
+            self.best_estimator_ = PLSDA(**params)
+        elif self.algorithm == "TanimotoSVC":
+            self.best_estimator_ = TanimotoSVC(**params, probability=True, random_state=self.random_state)
+        elif self.algorithm == "SVC":
             params = self._resolve_svm_gamma(params)
             self.best_estimator_ = SVC(**params, random_state=self.random_state, probability=True)
         elif self.algorithm == "KNeighborsClassifier":
@@ -1978,6 +2068,8 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
 
     _BASE_ALGORITHMS = (
         "SVR",
+        "TanimotoSVR",
+        "TanimotoKernelRidge",
         "KNeighborsRegressor",
         "RandomForestRegressor",
         "ExtraTreesRegressor",
@@ -2033,7 +2125,12 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         """Objective function for Optuna optimization"""
 
         # Model selection and hyperparameter suggestions
-        if self.algorithm == "SVR":
+        if self.algorithm == "TanimotoKernelRidge":
+            model = TanimotoKernelRidge(alpha=trial.suggest_float("alpha", 1e-4, 1e2, log=True))
+        elif self.algorithm == "TanimotoSVR":
+            model = TanimotoSVR(C=trial.suggest_float("C", 1e-2, 1e2, log=True),
+                                epsilon=trial.suggest_float("epsilon", 1e-4, 1.0, log=True))
+        elif self.algorithm == "SVR":
             C = trial.suggest_float("C", 1e-2, 1e2, log=True)
             epsilon = trial.suggest_float("epsilon", 1e-4, 1.0, log=True)
             kernel = trial.suggest_categorical("kernel", ["linear", "rbf", "poly", "sigmoid"])
@@ -2368,6 +2465,7 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         selected on the same folds they are scored on). For an unbiased estimate, use
         ``nested_score(X, y)``.
         """
+        _clear_fitted(self)
         # Store feature names before check_X_y converts DataFrame to numpy
         self._store_feature_names(X)
 
@@ -2430,7 +2528,11 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         # so predictions are made on identically-scaled features).
         self._create_best_estimator()
         self.best_estimator_ = self._wrap_model(self.best_estimator_, X)
-        self._fit_best_estimator(X, y)
+        try:
+            self._fit_best_estimator(X, y)
+        except Exception:
+            del self.best_estimator_
+            raise
 
         # Set output dimensions
         self.n_outputs_ = 1 if y.ndim == 1 else y.shape[1]
@@ -2441,7 +2543,11 @@ class RegressorOptimizer(RegressorMixin, OptimizerBase):
         """Create the best estimator with optimal parameters"""
         params = self.best_params_.copy()
 
-        if self.algorithm == "SVR":
+        if self.algorithm == "TanimotoKernelRidge":
+            self.best_estimator_ = TanimotoKernelRidge(**params)
+        elif self.algorithm == "TanimotoSVR":
+            self.best_estimator_ = TanimotoSVR(**params)
+        elif self.algorithm == "SVR":
             params = self._resolve_svm_gamma(params)
             self.best_estimator_ = SVR(**params)
         elif self.algorithm == "KNeighborsRegressor":
@@ -2591,6 +2697,7 @@ class Optimizer(BaseEstimator):
         early_stopping_patience=None,
         n_jobs=1,
         scale="auto",
+        sampler="tpe",
     ):
         """
         Initialize the universal optimizer.
@@ -2667,6 +2774,7 @@ class Optimizer(BaseEstimator):
                 early_stopping_patience=early_stopping_patience,
                 n_jobs=n_jobs,
                 scale=scale,
+                sampler=sampler,
             )
             self._estimator_type = "classifier"
         else:
@@ -2684,6 +2792,7 @@ class Optimizer(BaseEstimator):
                 early_stopping_patience=early_stopping_patience,
                 n_jobs=n_jobs,
                 scale=scale,
+                sampler=sampler,
             )
             self._estimator_type = "regressor"
 
@@ -2700,6 +2809,7 @@ class Optimizer(BaseEstimator):
         self.early_stopping_patience = early_stopping_patience
         self.n_jobs = n_jobs
         self.scale = scale
+        self.sampler = sampler
 
     def __sklearn_tags__(self):
         """Expose the estimator type of the wrapped optimizer (sklearn >= 1.6).
@@ -2721,6 +2831,7 @@ class Optimizer(BaseEstimator):
         ``groups`` (one label per sample, optional) keeps samples with the same label
         in the same CV fold; see ``ClassifierOptimizer.fit``.
         """
+        _clear_fitted(self)
         try:
             self._optimizer.fit(X, y, groups=groups)
         except Exception:
@@ -2769,7 +2880,7 @@ class Optimizer(BaseEstimator):
         """Return the score of the model on the test data"""
         return self._optimizer.score(X, y)
 
-    def nested_score(self, X, y, outer_cv=5, groups=None):
+    def nested_score(self, X, y, outer_cv=5, groups=None, n_repeats=1):
         """Unbiased generalization estimate via nested cross-validation.
 
         ``best_score_`` is optimistically biased because the hyperparameters are
@@ -2780,7 +2891,7 @@ class Optimizer(BaseEstimator):
         With ``groups``, no group is split in the outer folds or in any inner search.
         """
         stratify = self._estimator_type == "classifier"
-        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify, groups)
+        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state, stratify, groups, n_repeats)
 
     def get_params(self, deep=True):
         """Get parameters for this estimator"""
@@ -2798,6 +2909,7 @@ class Optimizer(BaseEstimator):
             "early_stopping_patience": self.early_stopping_patience,
             "n_jobs": self.n_jobs,
             "scale": self.scale,
+            "sampler": self.sampler,
         }
 
     def set_params(self, **params):
@@ -2810,6 +2922,7 @@ class Optimizer(BaseEstimator):
             # unless the caller explicitly provided a scoring value.
             current = self.get_params()  # scoring is the raw user value (None = auto)
             current.update(params)
+            _clear_fitted(self)
             self.__init__(**current)
         else:
             # Update existing parameters on both this object and the internal optimizer.
@@ -2912,6 +3025,7 @@ class AlgorithmBenchmark:
         verbose: Union[bool, int] = False,
         include_dummy: bool = True,
         scale: Union[bool, str] = "auto",
+        sampler: str = "tpe",
     ):
         if task not in ("classification", "regression"):
             raise ValueError("task must be 'classification' or 'regression'")
@@ -2949,6 +3063,7 @@ class AlgorithmBenchmark:
         self.verbose = verbose
         self.include_dummy = include_dummy
         self.scale = scale
+        self.sampler = sampler
 
     def _run_dummy(self, X, y, groups=None):
         """Evaluate the dummy baseline via cross-validation (no Optuna)."""
@@ -3010,7 +3125,7 @@ class AlgorithmBenchmark:
         seed (``random_state``, or one drawn now when it is None). A splitter with an
         integer seed yields identical folds on every ``split()`` call, so passing the
         same object to every Optimizer aligns their folds without also pinning the
-        Optuna sampler seeds. A splitter object passed as ``cv`` is used as-is.
+        Optuna sampler seeds. Custom splitters are evaluated once in fit().
         """
         if not isinstance(self.cv, int):
             splits = _materialize_splits(self.cv)
@@ -3042,6 +3157,7 @@ class AlgorithmBenchmark:
             early_stopping_patience=self.early_stopping_patience,
             n_jobs=self.n_jobs,
             scale=self.scale,
+            sampler=self.sampler,
         )
         t0 = _time.monotonic()
         try:
@@ -3086,6 +3202,7 @@ class AlgorithmBenchmark:
         """
         from joblib import Parallel, delayed
 
+        _clear_fitted(self)
         # One splitter for the whole benchmark, built before the (possibly
         # process-parallel) runs so every worker receives the same seeded object.
         if groups is not None:
@@ -3093,6 +3210,11 @@ class AlgorithmBenchmark:
             if isinstance(self.cv, int) and len(set(groups.tolist())) < self.cv:
                 raise ValueError(f"Cannot build {self.cv} folds from {len(set(groups.tolist()))} distinct group(s).")
         self.cv_ = self._make_shared_cv(grouped=groups is not None)
+
+        if hasattr(self.cv, "split"):
+            self.cv_ = (list(self.cv.split(X, y)) if groups is None else
+                        _group_splits(self.cv, X, y, groups, self.task == "classification",
+                                      self.random_state))
 
         results = Parallel(n_jobs=self.n_jobs_algorithms)(
             delayed(self._run_one)(alg, X, y, groups) for alg in self.algorithms
@@ -3130,6 +3252,15 @@ class AlgorithmBenchmark:
             self.dummy_estimator_ = dummy_result.get("_dummy_estimator")
 
         return self
+
+    def nested_score(self, X, y, outer_cv=5, groups=None, n_repeats=1):
+        """Repeat algorithm selection and tuning within each outer training fold.
+
+        Return one score per outer holdout in repeat order. For multiple repeats
+        use integer outer_cv. The dummy never participates in selection.
+        """
+        return _nested_cv_score(self, X, y, self.scoring, outer_cv, self.random_state,
+                                self.task == "classification", groups, n_repeats)
 
     def summary(self):
         """
